@@ -2657,6 +2657,7 @@ func (m *UI) updateSessionMessage(msg message.Message) tea.Cmd {
 			// to avoid clearing the cache
 			if (tc.Finished && !existingToolCall.Finished) || tc.Input != existingToolCall.Input {
 				toolItem.SetToolCall(tc)
+				m.promoteIsolatedDispatch(msg.ID, tc, toolItem)
 			}
 		}
 		if existingToolItem == nil {
@@ -2859,6 +2860,24 @@ func (m *UI) handleAgentTask(task workspace.AgentTask) {
 		m.chat.ScrollToBottom()
 		m.chat.SelectLast()
 	}
+}
+
+// promoteIsolatedDispatch swaps a plain agent_dispatch block for the
+// dispatch card once its input says the workspace is isolated. The block
+// is built when the call starts streaming, before there is any input to
+// read the workspace from, so the card can only be chosen once the input
+// arrives. That is before the tool runs, so there is no result to carry
+// over; live state the card missed meanwhile is seeded on the swap.
+func (m *UI) promoteIsolatedDispatch(messageID string, tc message.ToolCall, item chat.ToolMessageItem) {
+	if tc.Name != agent.AgentDispatchToolName || !chat.IsIsolatedDispatch(tc, nil) {
+		return
+	}
+	if _, ok := item.(*chat.DispatchToolMessageItem); ok {
+		return
+	}
+	card := chat.NewToolMessageItem(m.com.Styles, messageID, tc, nil, false, m.com.Workspace.WorkingDir())
+	m.chat.ReplaceMessage(card)
+	m.seedAgentTasks([]chat.MessageItem{card})
 }
 
 // seedAgentTasks attaches live state to dispatch blocks built from
