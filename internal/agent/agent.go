@@ -141,14 +141,6 @@ type SessionAgentCall struct {
 	// turn (#397) reports into the steers' record instead. Nil
 	// everywhere else.
 	turnText func(call SessionAgentCall, text string)
-	// systemDelivery marks a dispatch-result delivery turn (#388): a
-	// queue partition keeps it where it would drop a user prompt
-	// (ClearQueue, Cancel), and the queued-prompt surfaces the UI reads
-	// (QueuedPrompts, QueuedPromptsList) skip it, so Esc-clears-queue
-	// never drops a delivery and the queue pill never counts one. It
-	// is unexported so external callers cannot forge it.
-	systemDelivery bool
-
 	// HostContext is what the host application had in view when the
 	// prompt was sent. The model sees it with this prompt only; it is
 	// not stored with the message.
@@ -529,19 +521,6 @@ func (a *sessionAgent) sessionMu(sessionID string) *sync.Mutex {
 // buffered terminal event. The recursive Run falls back to the default
 // broker publish, which is what existing subscribers expect for queued
 // turns.
-// unpinDeliveryModel lets a dispatch-result delivery (#388) run on
-// whatever model the agent runs on when its turn comes: a model pinned or
-// switched while the delivery waited applies to it too, instead of the
-// one captured when it was queued.
-func unpinDeliveryModel(call SessionAgentCall) SessionAgentCall {
-	if call.systemDelivery {
-		call.Model = Model{}
-		call.ProviderOptions = nil
-		call.MaxOutputTokens = 0
-	}
-	return call
-}
-
 // consume reports a queued call's fate to its OnConsumed waiter (#351):
 // true when the queue handed the message to a turn, false when a
 // queue-removal path dropped it without running. Nil-safe, calls with
@@ -620,15 +599,6 @@ func (a *sessionAgent) drainQueueForStep(sessionID string) (fold, canceled []Ses
 	queuedCalls, _ := a.messageQueue.Get(sessionID)
 	var keep []SessionAgentCall
 	for _, queued := range queuedCalls {
-		// A dispatch-result delivery (#388) always runs as its own turn,
-		// so its verdict and RunComplete are its own; folding it into the
-		// running turn would never hand it to the queue's consume path,
-		// and a cancel never drops it: the result outlives the turn it
-		// was meant for.
-		if queued.systemDelivery {
-			keep = append(keep, queued)
-			continue
-		}
 		if a.canceledBySeq(sessionID, queued.acceptSeq) {
 			canceled = append(canceled, queued)
 			continue
@@ -737,25 +707,11 @@ func (a *sessionAgent) settleDroppedCalls(drops []SessionAgentCall) {
 // hanging when their queued prompt is discarded without running.
 func (a *sessionAgent) clearQueueAndNotify(sessionID string) {
 	queued, ok := a.messageQueue.Get(sessionID)
+	a.messageQueue.Del(sessionID)
 	if !ok {
 		return
 	}
-	// System deliveries (#388) are exempt: a dispatch result the parent
-	// has not consumed yet survives the clear and still runs.
-	var drops, keep []SessionAgentCall
-	for _, call := range queued {
-		if call.systemDelivery {
-			keep = append(keep, call)
-			continue
-		}
-		drops = append(drops, call)
-	}
-	if len(keep) > 0 {
-		a.messageQueue.Set(sessionID, keep)
-	} else {
-		a.messageQueue.Del(sessionID)
-	}
-	a.settleDroppedCalls(drops)
+	a.settleDroppedCalls(queued)
 }
 
 // clearPendingCancel removes any pending-cancel mark for sessionID. It
@@ -1725,7 +1681,6 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	}
 	firstQueuedMessage := queuedMessages[0]
 	a.messageQueue.Set(call.SessionID, queuedMessages[1:])
-	firstQueuedMessage = unpinDeliveryModel(firstQueuedMessage)
 	firstQueuedMessage.consume(true)
 	// Reserve a fresh accept for the dequeued prompt before dropping the
 	// lock so acceptedRuns > 0 across the handoff into the recursive
@@ -1930,7 +1885,6 @@ func (a *sessionAgent) summarize(ctx context.Context, largeModel Model, sessionI
 	}
 	firstQueuedMessage := queuedMessages[0]
 	a.messageQueue.Set(sessionID, queuedMessages[1:])
-	firstQueuedMessage = unpinDeliveryModel(firstQueuedMessage)
 	firstQueuedMessage.consume(true)
 	_, qErr := a.Run(ctx, firstQueuedMessage)
 	return qErr
@@ -2730,16 +2684,11 @@ func (a *sessionAgent) HasPendingWork(sessionID string) bool {
 }
 
 func (a *sessionAgent) QueuedPrompts(sessionID string) int {
-	l, _ := a.messageQueue.Get(sessionID)
-	// The pill counts prompts the user typed; a dispatch-result delivery
-	// waits in the same queue without being one (#388).
-	count := 0
-	for _, call := range l {
-		if !call.systemDelivery {
-			count++
-		}
+	l, ok := a.messageQueue.Get(sessionID)
+	if !ok {
+		return 0
 	}
-	return count
+	return len(l)
 }
 
 // QueuedPromptsList returns the queued prompts a user sees. Hidden
@@ -2752,7 +2701,7 @@ func (a *sessionAgent) QueuedPromptsList(sessionID string) []string {
 	}
 	prompts := make([]string, 0, len(l))
 	for _, call := range l {
-		if !call.HiddenUserMessage && !call.systemDelivery {
+		if !call.HiddenUserMessage {
 			prompts = append(prompts, call.Prompt)
 		}
 	}

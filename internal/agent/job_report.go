@@ -22,7 +22,7 @@ func (c *coordinator) reportJob(sessionID string, job *shell.BackgroundShell) {
 		slog.Debug("Dropping a job report for a missing session", "job", job.ID, "session", sessionID, "error", err)
 		return
 	}
-	c.deliverReport(sessionID, jobReport(job, c.cfg.Config().Options.DataDirectory))
+	c.deliverReport(context.Background(), sessionID, jobReport(job, c.cfg.Config().Options.DataDirectory))
 }
 
 // jobReport describes a finished job: its command, how it ended, how long

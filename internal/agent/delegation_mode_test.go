@@ -31,13 +31,10 @@ func TestEffectiveToolNamesByRunMode(t *testing.T) {
 		isSubAgent  bool
 		want        []string
 	}{
-		// Upstream's detached tools are off until options.upstream_subagents
-		// turns them on: the fork's dispatch_agent family covers interactive
-		// delegation, and this coordinator carries no config to say so.
 		{
-			name:        "interactive delegates in-process without the detached pair",
+			name:        "interactive delegates detached",
 			interactive: true,
-			want:        []string{AgentToolName, "question", "view"},
+			want:        []string{AgentDispatchToolName, AgentSendToolName, "question", "view"},
 		},
 		{
 			name:        "headless delegates blocking",

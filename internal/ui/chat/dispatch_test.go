@@ -30,8 +30,8 @@ func newDispatchItem(t *testing.T, result *message.ToolResult) *DispatchToolMess
 	sty := styles.CharmtonePantera()
 	return NewDispatchToolMessageItem(&sty, message.ToolCall{
 		ID:       "call-dispatch-1",
-		Name:     agent.DispatchAgentToolName,
-		Input:    `{"prompt":"implement the login form with validation"}`,
+		Name:     agent.AgentDispatchToolName,
+		Input:    `{"prompt":"implement the login form with validation","workspace":"isolated"}`,
 		Finished: true,
 	}, result, false)
 }
@@ -42,7 +42,7 @@ func dispatchToolOpts(result *message.ToolResult, spinning bool) *ToolRenderOpts
 	return &ToolRenderOpts{
 		ToolCall: message.ToolCall{
 			ID:       "call-dispatch-1",
-			Name:     agent.DispatchAgentToolName,
+			Name:     agent.AgentDispatchToolName,
 			Input:    `{"prompt":"implement the login form with validation"}`,
 			Finished: true,
 		},
@@ -650,4 +650,35 @@ func TestDispatchCardSteerWidthGolden(t *testing.T) {
 	item.UpdateSteerAnswer("assistant-1", "on it, splitting the render pass")
 
 	golden.RequireEqual(t, []byte(ansi.Strip(item.Render(60))))
+}
+
+// Which block an agent_dispatch call renders as: an isolated workspace,
+// read from the call's input or the handle's metadata, gets the dispatch
+// card; a shared one gets the plain subagent block. A dispatch_agent call
+// from a session saved before agent_dispatch absorbed it (#600) still
+// renders as the card.
+func TestNewToolMessageItemPicksDispatchCard(t *testing.T) {
+	t.Parallel()
+	sty := styles.CharmtonePantera()
+	isolatedMeta := `{"label":"tester","workspace":"isolated"}`
+	for _, tc := range []struct {
+		name   string
+		call   message.ToolCall
+		result *message.ToolResult
+		card   bool
+	}{
+		{name: "isolated input", call: message.ToolCall{Name: agent.AgentDispatchToolName, Input: `{"prompt":"p","label":"t","workspace":"isolated"}`}, card: true},
+		{name: "isolated metadata", call: message.ToolCall{Name: agent.AgentDispatchToolName, Input: `{`}, result: &message.ToolResult{Metadata: isolatedMeta}, card: true},
+		{name: "shared", call: message.ToolCall{Name: agent.AgentDispatchToolName, Input: `{"prompt":"p","label":"t"}`}},
+		{name: "legacy dispatch_agent", call: message.ToolCall{Name: "dispatch_agent", Input: `{"prompt":"p"}`}, card: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.call.ID = "call-1"
+			item := NewToolMessageItem(&sty, "msg-1", tc.call, tc.result, false, "/")
+			_, isCard := item.(*DispatchToolMessageItem)
+			require.Equal(t, tc.card, isCard)
+		})
+	}
+	require.True(t, HasNestedTools("dispatch_agent"), "a legacy dispatch card nests its agent's tool calls")
 }

@@ -872,6 +872,16 @@ func (m *Chat) RemoveMessage(id string) {
 	}
 }
 
+// ReplaceMessage swaps the message item that has item's ID for item, in
+// place. It is a no-op when no item has that ID.
+func (m *Chat) ReplaceMessage(item chat.MessageItem) {
+	idx, ok := m.idInxMap[item.ID()]
+	if !ok {
+		return
+	}
+	m.list.ReplaceItem(idx, item)
+}
+
 // RemoveStaleToolCalls removes the tool items of message messageID whose
 // calls are not in keep, as a retried response drops what its failed attempt
 // streamed. Only the live message is retried, so only the tail is scanned.

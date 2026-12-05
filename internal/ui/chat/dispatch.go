@@ -28,7 +28,7 @@ type AgentTaskSetter interface {
 	SetAgentTask(task workspace.AgentTask)
 }
 
-// DispatchToolMessageItem is the agent block for a dispatch_agent tool
+// DispatchToolMessageItem is the agent block for an isolated agent_dispatch call
 // call (#65): a live status card, not a static tool-call record. While
 // the dispatched agent runs it shows the dispatch state, elapsed time,
 // tokens, and the agent's current todo as the one-line activity, with
@@ -87,7 +87,7 @@ func NewDispatchToolMessageItem(
 	d := &DispatchToolMessageItem{}
 	d.baseToolMessageItem = newBaseToolMessageItem(sty, toolCall, result, &DispatchToolRenderContext{dispatch: d}, canceled)
 	d.fallback = parseDispatchResult(result)
-	// The dispatch_agent tool call returns as soon as the run is
+	// The agent_dispatch call returns as soon as the run is
 	// backgrounded, so the card's spinner keys off the dispatch
 	// lifecycle, not the tool call: it spins while the dispatched agent
 	// works and stops on the terminal states.

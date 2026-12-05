@@ -2,23 +2,14 @@ package agent
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 
-	"charm.land/fantasy"
-	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/dispatch"
 	"github.com/charmbracelet/crush/internal/message"
 )
-
-//go:embed templates/message_agent.md
-var messageAgentToolDescription string
-
-// MessageAgentToolName is the registered name of the MessageAgent tool.
-const MessageAgentToolName = "message_agent"
 
 // MessageAgentParams are the MessageAgent tool's arguments. Address the
 // agent by task session or by its @handle (#313); exactly one is needed.
@@ -168,66 +159,4 @@ func SteerOutcomeError(sessionID string, outcome DispatchSteerOutcome) error {
 	default:
 		return fmt.Errorf("agent %s: %s", sessionID, outcome.Text)
 	}
-}
-
-// messageAgentTool builds the MessageAgent tool (#312): the model-facing
-// front door of the injection queue. One mechanism, two front doors — the
-// editor's leading @handle routing is the human's (#313); this is the
-// model's. The tool returns once the message is queued; the agent's
-// response arrives on the dispatch block in the chat, not as the tool's
-// result.
-func (c *coordinator) messageAgentTool() fantasy.AgentTool {
-	return fantasy.NewAgentTool(
-		MessageAgentToolName,
-		messageAgentToolDescription,
-		func(ctx context.Context, params MessageAgentParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			from := tools.GetSessionFromContext(ctx)
-			var err error
-			switch {
-			case params.SessionID != "" && params.Handle != "":
-				// Both set: accept only when the handle names the same
-				// session — a contradictory address is refused rather
-				// than silently preferred one way (#400).
-				handle := dispatch.HandleSlug(params.Handle)
-				snap, ok := c.DispatchByHandle(from, handle)
-				switch {
-				case !ok:
-					err = fmt.Errorf("no agent with handle @%s in this session; dispatch one first", handle)
-				case snap.Entry.SessionID != params.SessionID:
-					err = fmt.Errorf("handle @%s and session_id %s name different agents; provide exactly one of handle or session_id", handle, params.SessionID)
-				default:
-					err = c.DeliverAgentMessage(ctx, AgentMessage{
-						SessionID:     params.SessionID,
-						FromSessionID: from,
-						Text:          params.Message,
-					})
-				}
-			case params.SessionID != "":
-				err = c.DeliverAgentMessage(ctx, AgentMessage{
-					SessionID:     params.SessionID,
-					FromSessionID: from,
-					Text:          params.Message,
-				})
-			case params.Handle != "":
-				err = c.DeliverAgentMessageByHandle(ctx, from, dispatch.HandleSlug(params.Handle), params.Message, nil)
-			default:
-				err = errors.New("provide exactly one of handle or session_id")
-			}
-			if err != nil {
-				return fantasy.NewTextErrorResponse(err.Error()), nil
-			}
-			addressed := params.SessionID
-			if addressed == "" {
-				addressed = "@" + dispatch.HandleSlug(params.Handle)
-			}
-			// Queued, not delivered (#398): the message reaches the agent
-			// at its next step, and a run that ends first never reads it —
-			// the dispatch's terminal result then lists it under
-			// undelivered_steers.
-			return fantasy.NewTextResponse(fmt.Sprintf(
-				"Message queued for the running agent (%s). It lands as the agent's next input; the agent's response appears on its dispatch block in the chat. If the agent's run ends before it reads the message, the dispatch result lists it under undelivered_steers.",
-				addressed,
-			)), nil
-		},
-	)
 }

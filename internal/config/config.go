@@ -528,26 +528,20 @@ type Options struct {
 	// the SQLite database and workspace overrides. Relative paths are
 	// resolved against the working directory; absolute paths are used
 	// verbatim. After defaulting the stored value is always absolute.
-	DataDirectory             string   `json:"data_directory,omitempty" jsonschema:"description=Directory for storing application data. Relative paths are resolved against the working directory; absolute paths are used as-is.,default=.crush,example=.crush"`
-	DisabledTools             []string `json:"disabled_tools,omitempty" jsonschema:"description=List of built-in tools to disable and hide from the agent,example=bash,example=sourcegraph"`
-	DisableProviderAutoUpdate bool     `json:"disable_provider_auto_update,omitempty" jsonschema:"description=Disable providers auto-update,default=false"`
-	DisableSubagents          bool     `json:"disable_subagents,omitempty" jsonschema:"description=Prevent agents from starting subagents. Removes the agent\\, agent_dispatch\\, agent_send\\, agent_status\\, agent_stop\\, and agentic_fetch tools,default=false"`
-	// UpstreamSubagents turns on upstream's detached subagent tools
-	// (agent_dispatch, agent_send, agent_status, agent_stop) beside the
-	// fork's dispatch_agent family. Off by default: the two families
-	// overlap, and a session should carry one way to start a subagent
-	// until they are unified.
-	UpstreamSubagents       bool         `json:"upstream_subagents,omitempty" jsonschema:"description=Enable upstream's agent_dispatch/agent_send/agent_status/agent_stop subagent tools alongside dispatch_agent. Off by default until the two families are unified.,default=false"`
-	DisableDefaultProviders bool         `json:"disable_default_providers,omitempty" jsonschema:"description=Ignore all default/embedded providers. When enabled\\, providers must be fully specified in the config file with base_url\\, models\\, and api_key - no merging with defaults occurs,default=false"`
-	Attribution             *Attribution `json:"attribution,omitempty" jsonschema:"description=Attribution settings for generated content"`
-	DisableMetrics          bool         `json:"disable_metrics,omitempty" jsonschema:"description=Disable sending metrics,default=false"`
-	InitializeAs            string       `json:"initialize_as,omitempty" jsonschema:"description=Name of the context file to create/update during project initialization,default=AGENTS.md,example=AGENTS.md,example=CRUSH.md,example=CLAUDE.md,example=docs/LLMs.md"`
-	AutoLSP                 *bool        `json:"auto_lsp,omitempty" jsonschema:"description=Automatically setup LSPs based on root markers,default=true"`
-	Progress                *bool        `json:"progress,omitempty" jsonschema:"description=Show indeterminate progress updates during long operations,default=true"`
-	Notifications           string       `json:"notifications,omitempty" jsonschema:"description=Notification style to use. Options: auto (default)\\, native\\, osc\\, bell\\, disabled. Auto selects based on environment: native for local sessions\\, osc for SSH (with automatic OSC 99/777 detection).,enum=auto,enum=native,enum=osc,enum=bell,enum=disabled,default=auto"`
-	DisabledSkills          []string     `json:"disabled_skills,omitempty" jsonschema:"description=List of skill names to disable and hide from the agent,example=crush-config"`
-	RequestTimeout          *int         `json:"request_timeout,omitempty" jsonschema:"description=Timeout in seconds for each LLM API request. Streaming responses are aborted only after this much inactivity between tokens\\, so slow but active streams are never killed; the wait for the first token gets at least five minutes for prompt prefill. 0 disables it\\, negative values are invalid.,default=60,example=120,example=300,example=0"`
-	MaxBackgroundJobs       *int         `json:"max_background_jobs,omitempty" jsonschema:"description=How many background shell jobs may run at once in each session. Jobs that have finished never count against it. Across all sessions at most 500 run at once\\, or this many if it is higher. 0 or negative restores the default.,default=50,example=10,example=200"`
+	DataDirectory             string       `json:"data_directory,omitempty" jsonschema:"description=Directory for storing application data. Relative paths are resolved against the working directory; absolute paths are used as-is.,default=.crush,example=.crush"`
+	DisabledTools             []string     `json:"disabled_tools,omitempty" jsonschema:"description=List of built-in tools to disable and hide from the agent,example=bash,example=sourcegraph"`
+	DisableProviderAutoUpdate bool         `json:"disable_provider_auto_update,omitempty" jsonschema:"description=Disable providers auto-update,default=false"`
+	DisableSubagents          bool         `json:"disable_subagents,omitempty" jsonschema:"description=Prevent agents from starting subagents. Removes the agent\\, agent_dispatch\\, agent_send\\, agent_status\\, agent_stop\\, and agentic_fetch tools,default=false"`
+	DisableDefaultProviders   bool         `json:"disable_default_providers,omitempty" jsonschema:"description=Ignore all default/embedded providers. When enabled\\, providers must be fully specified in the config file with base_url\\, models\\, and api_key - no merging with defaults occurs,default=false"`
+	Attribution               *Attribution `json:"attribution,omitempty" jsonschema:"description=Attribution settings for generated content"`
+	DisableMetrics            bool         `json:"disable_metrics,omitempty" jsonschema:"description=Disable sending metrics,default=false"`
+	InitializeAs              string       `json:"initialize_as,omitempty" jsonschema:"description=Name of the context file to create/update during project initialization,default=AGENTS.md,example=AGENTS.md,example=CRUSH.md,example=CLAUDE.md,example=docs/LLMs.md"`
+	AutoLSP                   *bool        `json:"auto_lsp,omitempty" jsonschema:"description=Automatically setup LSPs based on root markers,default=true"`
+	Progress                  *bool        `json:"progress,omitempty" jsonschema:"description=Show indeterminate progress updates during long operations,default=true"`
+	Notifications             string       `json:"notifications,omitempty" jsonschema:"description=Notification style to use. Options: auto (default)\\, native\\, osc\\, bell\\, disabled. Auto selects based on environment: native for local sessions\\, osc for SSH (with automatic OSC 99/777 detection).,enum=auto,enum=native,enum=osc,enum=bell,enum=disabled,default=auto"`
+	DisabledSkills            []string     `json:"disabled_skills,omitempty" jsonschema:"description=List of skill names to disable and hide from the agent,example=crush-config"`
+	RequestTimeout            *int         `json:"request_timeout,omitempty" jsonschema:"description=Timeout in seconds for each LLM API request. Streaming responses are aborted only after this much inactivity between tokens\\, so slow but active streams are never killed; the wait for the first token gets at least five minutes for prompt prefill. 0 disables it\\, negative values are invalid.,default=60,example=120,example=300,example=0"`
+	MaxBackgroundJobs         *int         `json:"max_background_jobs,omitempty" jsonschema:"description=How many background shell jobs may run at once in each session. Jobs that have finished never count against it. Across all sessions at most 500 run at once\\, or this many if it is higher. 0 or negative restores the default.,default=50,example=10,example=200"`
 	// PinentryIntegrated renders GPG passphrase/PIN prompts as a native
 	// Crush dialog (loopback pinentry) instead of handing the terminal
 	// over to an external pinentry program. No GPG or git configuration
@@ -578,7 +572,7 @@ type Options struct {
 	// TodoEnforcement carries the global todo enforcement defaults
 	// (#315); per agent type overrides live on the agent definitions.
 	TodoEnforcement *TodoEnforcementConfig `json:"todo_enforcement,omitempty" jsonschema:"description=Proactive todo enforcement: inject a nudge when an agent works without a todo list, and optionally reject mutating tools until one exists"`
-	// Dispatch carries the dispatch_agent tool's limits (#390).
+	// Dispatch carries the isolated agent_dispatch limits (#390).
 	Dispatch *DispatchOptions `json:"dispatch,omitempty" jsonschema:"description=Dispatched agent options"`
 	// A2A carries the A2A host's optional TCP listener (#358).
 	A2A *A2AOptions `json:"a2a,omitempty" jsonschema:"description=A2A host options: an optional TLS-only TCP listener beside the per-process unix socket"`
@@ -591,21 +585,21 @@ type Options struct {
 // disk, memory and API budget.
 const DefaultDispatchMaxConcurrent = 4
 
-// DefaultDispatchAgent is the agent definition dispatch_agent runs when
+// DefaultDispatchAgent is the agent definition an isolated dispatch runs when
 // its call names no agent (#433).
 const DefaultDispatchAgent = AgentWorker
 
-// DispatchOptions configures the dispatch_agent tool (#390).
+// DispatchOptions configures isolated dispatches (#390).
 type DispatchOptions struct {
 	// MaxConcurrent caps the concurrently running dispatched agents:
 	// live dispatches plus setups still in flight. A value below 1 is
 	// a load error; nil resolves to DefaultDispatchMaxConcurrent.
 	MaxConcurrent *int `json:"max_concurrent,omitempty" jsonschema:"description=Maximum number of concurrently running dispatched agents; a value below 1 is a load error,default=4,example=2"`
-	// DefaultAgent is the agent id dispatch_agent runs when its call
+	// DefaultAgent is the agent id an isolated dispatch runs when its call
 	// names no agent (#433). It must name an existing dispatch agent
 	// that is not disabled; anything else is a load error. Empty
 	// resolves to DefaultDispatchAgent.
-	DefaultAgent string `json:"default_agent,omitempty" jsonschema:"description=Agent id dispatch_agent runs when the call names no agent; must be an enabled dispatch agent,default=worker"`
+	DefaultAgent string `json:"default_agent,omitempty" jsonschema:"description=Agent id an isolated agent_dispatch runs when the call names no agent; must be an enabled dispatch agent,default=worker"`
 }
 
 // GetDispatchMaxConcurrent returns the resolved dispatch concurrency cap
@@ -1859,9 +1853,6 @@ func allToolNames() []string {
 		"job_kill",
 		"job_list",
 		"download",
-		"dispatch_agent",
-		"message_agent",
-		"cancel_dispatch",
 		"apply_dispatch",
 		"dismiss_dispatch",
 		"edit",
@@ -1894,10 +1885,7 @@ func allToolNames() []string {
 }
 
 // subagentToolNames are the tools that start or manage subagents.
-var subagentToolNames = []string{
-	"agent", "agent_dispatch", "agent_send", "agent_status", "agent_stop", "agentic_fetch",
-	"dispatch_agent", "message_agent", "cancel_dispatch",
-}
+var subagentToolNames = []string{"agent", "agent_dispatch", "agent_send", "agent_status", "agent_stop", "agentic_fetch"}
 
 func resolveAllowedTools(allTools []string, disabledTools []string) []string {
 	if disabledTools == nil {

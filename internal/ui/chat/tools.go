@@ -337,9 +337,15 @@ func NewToolMessageItem(
 		item = NewSourcegraphToolMessageItem(sty, toolCall, result, canceled)
 	case tools.DiagnosticsToolName:
 		item = NewDiagnosticsToolMessageItem(sty, toolCall, result, canceled)
-	case agent.AgentToolName, agent.AgentDispatchToolName:
+	case agent.AgentToolName:
 		item = NewAgentToolMessageItem(sty, toolCall, result, canceled)
-	case agent.DispatchAgentToolName:
+	case agent.AgentDispatchToolName:
+		if IsIsolatedDispatch(toolCall, result) {
+			item = NewDispatchToolMessageItem(sty, toolCall, result, canceled)
+		} else {
+			item = NewAgentToolMessageItem(sty, toolCall, result, canceled)
+		}
+	case legacyDispatchToolName:
 		item = NewDispatchToolMessageItem(sty, toolCall, result, canceled)
 	case agent.AgentSendToolName, agent.AgentStatusToolName, agent.AgentStopToolName:
 		item = NewAgentControlToolMessageItem(sty, toolCall, result, canceled)
@@ -2192,6 +2198,28 @@ func (t *baseToolMessageItem) formatAgentResultForCopy() string {
 	}
 
 	return result.String()
+}
+
+// legacyDispatchToolName is the retired dispatch_agent tool, whose
+// isolated runs agent_dispatch absorbed (#600). Sessions saved before
+// that still carry its calls, and they keep rendering as dispatch cards.
+const legacyDispatchToolName = "dispatch_agent"
+
+// IsIsolatedDispatch reports whether an agent_dispatch call ran (or runs)
+// its subagent in an isolated worktree, which renders as a dispatch card
+// rather than a plain subagent block. The answer comes from the call's
+// workspace parameter, or from the running handle's metadata once it has
+// returned.
+func IsIsolatedDispatch(toolCall message.ToolCall, result *message.ToolResult) bool {
+	var params agent.AgentDispatchParams
+	if json.Unmarshal([]byte(toolCall.Input), &params) == nil && params.Workspace == agent.WorkspaceIsolated {
+		return true
+	}
+	if result == nil || result.Metadata == "" {
+		return false
+	}
+	var meta agent.AgentDispatchResponseMetadata
+	return json.Unmarshal([]byte(result.Metadata), &meta) == nil && meta.Workspace == agent.WorkspaceIsolated
 }
 
 // prettifyToolName returns a human-readable name for tool names.

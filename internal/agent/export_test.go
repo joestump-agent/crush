@@ -336,13 +336,18 @@ func (h *DispatchHarness) ParentDeliveries() int {
 	return h.main.runCount()
 }
 
-// ParentPrompts returns the prompts the parent's main agent ran with:
-// the delivered terminal messages, in order.
+// ParentPrompts returns the delivered terminal messages the parent's main
+// agent ran with, in order: each report's output, which is the terminal
+// message the model reads.
 func (h *DispatchHarness) ParentPrompts() []string {
 	runs := h.main.runsSnapshot()
 	prompts := make([]string, len(runs))
 	for i, run := range runs {
-		prompts[i] = run.Prompt
+		if run.Report != nil {
+			prompts[i] = run.Report.Output
+		} else {
+			prompts[i] = run.Prompt
+		}
 	}
 	return prompts
 }

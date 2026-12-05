@@ -126,57 +126,24 @@ func TestCancelDispatchNeverCancelsParent(t *testing.T) {
 	require.Equal(t, dispatch.ReasonCanceled, entry.Result.KilledReason)
 }
 
-// The cancel_dispatch tool drives the same kill through the model's
-// interface: success by dispatch_id and by handle, refusals as tool
-// error responses, and a missing address refused up front.
-func TestCancelDispatchTool(t *testing.T) {
-	tests := []struct {
-		name    string
-		params  func(dispatch.DispatchResult) CancelDispatchParams
-		wantErr string
-	}{
-		{
-			name: "by dispatch id",
-			params: func(h dispatch.DispatchResult) CancelDispatchParams {
-				return CancelDispatchParams{DispatchID: h.DispatchID}
-			},
-		},
-		{
-			name: "by handle",
-			params: func(h dispatch.DispatchResult) CancelDispatchParams {
-				return CancelDispatchParams{Handle: "@" + h.Handle}
-			},
-		},
-		{
-			name:    "missing both params",
-			params:  func(dispatch.DispatchResult) CancelDispatchParams { return CancelDispatchParams{} },
-			wantErr: "dispatch_id or handle is required",
-		},
-		{
-			name: "unknown ref",
-			params: func(dispatch.DispatchResult) CancelDispatchParams {
-				return CancelDispatchParams{DispatchID: "no-such-dispatch"}
-			},
-			wantErr: "no dispatch",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c, agent, handle := dispatchForCancelTest(t)
-			tool := c.cancelDispatchTool()
+// agent_stop cancels an isolated dispatch by its label: the run ends
+// killed with the canceled reason, and the response says so. A label no
+// isolated dispatch answers to is an error that reaches no agent.
+func TestAgentStopCancelsIsolatedDispatch(t *testing.T) {
+	t.Run("by label", func(t *testing.T) {
+		c, agent, handle := dispatchForCancelTest(t)
+		resp := runTool(t, c.agentStopTool(), AgentStopToolName, AgentStopParams{Label: handle.Handle})
+		require.False(t, resp.IsError, "unexpected tool error: %s", resp.Content)
+		require.Contains(t, resp.Content, "Canceling dispatched agent")
+		require.Equal(t, []string{handle.SessionID}, agent.cancels())
+		entry := waitTerminalDispatch(t, c, handle.DispatchID, dispatch.StatusKilled)
+		require.Equal(t, dispatch.ReasonCanceled, entry.Result.KilledReason)
+	})
 
-			resp := runTool(t, tool, CancelDispatchToolName, tt.params(handle))
-			if tt.wantErr != "" {
-				require.True(t, resp.IsError, "expected a tool error, got: %s", resp.Content)
-				require.Contains(t, resp.Content, tt.wantErr)
-				require.Empty(t, agent.cancels())
-				return
-			}
-			require.False(t, resp.IsError, "unexpected tool error: %s", resp.Content)
-			require.Contains(t, resp.Content, "Canceling dispatched agent")
-			require.Equal(t, []string{handle.SessionID}, agent.cancels())
-			entry := waitTerminalDispatch(t, c, handle.DispatchID, dispatch.StatusKilled)
-			require.Equal(t, dispatch.ReasonCanceled, entry.Result.KilledReason)
-		})
-	}
+	t.Run("unknown label", func(t *testing.T) {
+		c, agent, _ := dispatchForCancelTest(t)
+		resp := runTool(t, c.agentStopTool(), AgentStopToolName, AgentStopParams{Label: "no-such-dispatch"})
+		require.True(t, resp.IsError, "expected a tool error, got: %s", resp.Content)
+		require.Empty(t, agent.cancels())
+	})
 }

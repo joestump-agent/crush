@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -99,7 +100,7 @@ func TestReconcileDispatchDeliveries(t *testing.T) {
 	}, 10*time.Second, 50*time.Millisecond)
 	run := main.lastRun()
 	require.Equal(t, parentID, run.SessionID)
-	require.True(t, run.HiddenUserMessage)
+	require.NotNil(t, run.Report)
 	require.Contains(t, run.Prompt, `"dispatch_id": "d-alive"`)
 	require.Contains(t, run.Prompt, `"key_findings": "finished before the crash"`)
 
@@ -121,6 +122,49 @@ func TestReconcileDispatchDeliveries(t *testing.T) {
 	records.mu.Lock()
 	defer records.mu.Unlock()
 	require.ElementsMatch(t, []string{"d-alive", "d-gone"}, records.delivered)
+}
+
+// Startup reconcile runs before the UI loads: it must hand each
+// re-delivery to a detached report turn rather than wait out a full turn
+// of the parent's model.
+func TestReconcileDispatchDeliveriesDoesNotWaitForTheTurn(t *testing.T) {
+	c, main, parentID := newDeliveryEnv(t)
+	main.gate = make(chan struct{})
+	release := sync.OnceFunc(func() { close(main.gate) })
+	// Cleanups run last-in first-out: this one opens the gate before the
+	// reaper waits on the held turn.
+	t.Cleanup(release)
+	records := &fakeRecordStore{
+		undelivered: []dispatch.UndeliveredDispatch{{
+			ParentSessionID: parentID,
+			Result: dispatch.DispatchResult{
+				DispatchID: "d-slow",
+				Handle:     "slow",
+				Status:     dispatch.StatusCompleted,
+			},
+		}},
+	}
+	c.dispatchRecords = records
+
+	returned := make(chan struct{})
+	go func() {
+		c.ReconcileDispatchDeliveries(t.Context())
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconcile waited on the parent's report turn")
+	}
+	require.Eventually(t, func() bool { return main.runCount() == 1 },
+		10*time.Second, 25*time.Millisecond, "the re-delivery still runs")
+
+	release()
+	require.Eventually(t, func() bool {
+		records.mu.Lock()
+		defer records.mu.Unlock()
+		return slices.Equal(records.delivered, []string{"d-slow"})
+	}, 10*time.Second, 25*time.Millisecond, "the finished turn stamps the record")
 }
 
 func TestReconcileDispatchDeliveriesNilRecords(t *testing.T) {
@@ -229,22 +273,19 @@ func (a *queueingMainAgent) HasPendingWork(sessionID string) bool {
 	return a.sessionAgent.HasPendingWork(sessionID)
 }
 
-// The review gap on #355: a delivery queued behind a busy parent was
-// never stamped, so every restart re-delivered it. The stamp now rides
-// the queued call's OnConsumed: nothing is stamped while the call sits
-// queued — a crash there must leave the payload to the reconcile — and
-// once the parent's turn ends and the handoff consumes the call, the
-// record is stamped, so neither the redelivery list nor a later
-// startup's reconcile delivers it again.
+// The review gap on #355: a report queued behind a busy parent must not
+// be stamped delivered before the queue consumes it, or a crash there
+// loses the payload with the record saying it arrived. The stamp rides
+// the queued call's verdict: nothing is stamped while the call sits
+// queued, and once the parent's turn ends and the handoff consumes the
+// call, the record is stamped, so a later reconcile does not deliver it
+// twice.
 func TestQueuedDeliveryStampedWhenConsumed(t *testing.T) {
 	c, fake, parentID := newDeliveryEnv(t)
 	records := newAgentRecordStore(t)
 	c.dispatchRecords = records
 	terminal := seedTerminalRecord(t, records, parentID, "d-queued")
-	spawns, spawned := trackDispatchSpawns(c)
 
-	// The large model keeps the fake's configured provider, so c.run
-	// resolves it; the turns themselves run on the two-step model.
 	model := &twoStepEchoModel{}
 	echo, echoState := newGatedEchoTool()
 	large := fake.model
@@ -266,7 +307,6 @@ func TestQueuedDeliveryStampedWhenConsumed(t *testing.T) {
 	c.agents[config.AgentCoder] = main
 	c.mainAgent = main
 
-	// The parent's own turn holds the session busy at its tool call.
 	runDone := make(chan error, 1)
 	go func() {
 		_, err := sa.Run(t.Context(), SessionAgentCall{SessionID: parentID, Prompt: "work", NonInteractive: true})
@@ -278,19 +318,18 @@ func TestQueuedDeliveryStampedWhenConsumed(t *testing.T) {
 		t.Fatal("the parent's turn never reached its tool call")
 	}
 
+	// One idle probe lets the delivery reach the session while its
+	// turn is still running, so the report waits in the queue.
 	main.staleIdle.Store(true)
 	c.deliverDispatchResult(t.Context(), parentID, terminal)
-	awaitSpawn(t, spawned, "the delivery flush")
 
 	queued, _ := sa.messageQueue.Get(parentID)
-	require.Len(t, queued, 1, "the delivery must wait in the parent's queue")
-	require.True(t, queued[0].systemDelivery)
+	require.Len(t, queued, 1, "the report must wait in the parent's queue")
+	require.NotNil(t, queued[0].Report)
 	require.NotNil(t, queued[0].OnConsumed)
 	require.Equal(t, []string{"d-queued"}, undeliveredIDs(t, records),
-		"a queued delivery must not be stamped before the queue consumes it")
+		"a queued report must not be stamped before the queue consumes it")
 
-	// The parent's turn ends; the handoff dequeues the delivery into its
-	// own turn, and the verdict stamps the record.
 	close(echoState.gate)
 	select {
 	case err := <-runDone:
@@ -300,56 +339,49 @@ func TestQueuedDeliveryStampedWhenConsumed(t *testing.T) {
 		n := runtime.Stack(buf, true)
 		t.Fatalf("the parent's turn and the delivery turn never finished\n%s", buf[:n])
 	}
-	awaitSpawn(t, spawned, "the delivered stamp")
-	require.Empty(t, undeliveredIDs(t, records), "a consumed delivery must be stamped delivered")
-	require.Equal(t, 4, model.stepsCount(), "the parent's turn and the delivery turn each serve two steps")
+	require.Eventually(t, func() bool { return len(undeliveredIDs(t, records)) == 0 },
+		10*time.Second, 25*time.Millisecond, "a consumed report must be stamped delivered")
+	// The parent's turn ends after its tool call and the report folds
+	// into that turn's last step, so two model steps serve both.
+	require.Equal(t, 2, model.stepsCount(), "the report folds into the parent's running turn")
 
 	msgs, err := c.messages.List(t.Context(), parentID)
 	require.NoError(t, err)
 	var persisted int
 	for _, msg := range msgs {
-		if msg.Role == message.User && strings.Contains(msg.Content().Text, `"dispatch_id": "d-queued"`) {
-			persisted++
+		for _, report := range msg.SubAgentReports() {
+			if strings.Contains(report.Output, `"dispatch_id": "d-queued"`) {
+				persisted++
+			}
 		}
 	}
-	require.Equal(t, 1, persisted, "the payload must reach the parent exactly once")
+	require.Equal(t, 1, persisted, "the report must reach the parent exactly once")
 
-	// A restart's reconcile finds nothing to re-deliver: no turn starts.
 	c.ReconcileDispatchDeliveries(t.Context())
-	require.Equal(t, int32(2), spawns.Load(), "reconcile must not re-deliver a consumed delivery")
+	require.Equal(t, 2, model.stepsCount(), "reconcile must not re-deliver a consumed report")
 }
 
-// A queued delivery the queue drops unrun reports false, and the record
-// stays unstamped: the next startup's reconcile re-delivers it from the
-// durable record. No removal path drops a system delivery today (#388
-// exempts them from every one), so the fake hands the verdict over
-// directly; the stamp must still never land on it.
-func TestQueuedDeliveryDroppedStaysUndelivered(t *testing.T) {
+// A queued report the queue drops is written to the transcript rather
+// than lost, so it counts as delivered: the stamp lands with the drop,
+// and the next startup's reconcile leaves it alone.
+func TestQueuedDeliveryDroppedIsRecordedAndStamped(t *testing.T) {
 	c, main, parentID := newDeliveryEnv(t)
 	records := newAgentRecordStore(t)
 	c.dispatchRecords = records
 	terminal := seedTerminalRecord(t, records, parentID, "d-dropped")
-	spawns, spawned := trackDispatchSpawns(c)
 
 	main.queue.Store(true)
 	c.deliverDispatchResult(t.Context(), parentID, terminal)
-	awaitSpawn(t, spawned, "the delivery flush")
 
 	queued := main.lastRun()
-	require.True(t, queued.systemDelivery)
-	require.NotNil(t, queued.OnConsumed, "the queued delivery must carry the stamp's verdict hook")
+	require.NotNil(t, queued.Report)
+	require.NotNil(t, queued.OnConsumed, "the queued report must carry the stamp's verdict hook")
+	require.Equal(t, []string{"d-dropped"}, undeliveredIDs(t, records))
 
 	queued.OnConsumed(false)
-	require.Equal(t, int32(1), spawns.Load(), "a dropped delivery must not start a stamp")
-	require.Equal(t, []string{"d-dropped"}, undeliveredIDs(t, records),
-		"a dropped delivery must stay undelivered")
+	require.Empty(t, undeliveredIDs(t, records),
+		"a dropped report is recorded by the queue, so it is delivered")
 
-	// The next startup's reconcile re-delivers it, and that delivery's
-	// success stamps it.
-	main.queue.Store(false)
 	c.ReconcileDispatchDeliveries(t.Context())
-	awaitSpawn(t, spawned, "the reconcile's delivery")
-	require.Equal(t, 2, main.runCount())
-	require.Contains(t, main.lastRun().Prompt, `"dispatch_id": "d-dropped"`)
-	require.Empty(t, undeliveredIDs(t, records))
+	require.Equal(t, 1, main.runCount(), "reconcile must not re-deliver a dropped-and-recorded report")
 }

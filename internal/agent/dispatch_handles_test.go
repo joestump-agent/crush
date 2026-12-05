@@ -157,19 +157,19 @@ func TestDeliverByHandleRoutesAndToolAcceptsHandle(t *testing.T) {
 
 	// The model-facing tool addresses by handle as well, with the "@"
 	// tolerated.
-	resp := runToolAsSession(t, c.messageAgentTool(), MessageAgentToolName, MessageAgentParams{
-		Handle:  "@tester",
+	resp := runToolAsSession(t, c.agentSendTool(), AgentSendToolName, AgentSendParams{
+		Label:   "@tester",
 		Message: "add tests please",
 	}, "dispatch-parent-session")
 	require.False(t, resp.IsError, "unexpected tool error: %s", resp.Content)
-	require.Contains(t, resp.Content, "@tester")
+	require.Contains(t, resp.Content, "tester")
 	require.Len(t, agent.injected(), 3)
 
 	agent.release()
 }
 
-// runToolAsSession is runTool over a caller-supplied session: the
-// message_agent tool scopes its delivery to the session it runs in
+// runToolAsSession is runTool over a caller-supplied session: agent_send
+// scopes its delivery to the session it runs in
 // (#399), so tests must be able to pick it.
 func runToolAsSession(t *testing.T, tool fantasy.AgentTool, name string, params any, sessionID string) fantasy.ToolResponse {
 	t.Helper()
@@ -216,18 +216,11 @@ func TestDeliverScopedToCallerSession(t *testing.T) {
 	require.False(t, ok)
 	require.Empty(t, c.DispatchLive("dispatch-other-session"))
 
-	resp := runToolAsSession(t, c.messageAgentTool(), MessageAgentToolName, MessageAgentParams{
-		SessionID: handle.SessionID,
-		Message:   "from the wrong session",
-	}, "dispatch-other-session")
-	require.True(t, resp.IsError, "a foreign session's tool call must refuse")
-	require.Contains(t, resp.Content, "no running agent")
-
-	resp = runToolAsSession(t, c.messageAgentTool(), MessageAgentToolName, MessageAgentParams{
-		Handle:  "tester",
+	resp := runToolAsSession(t, c.agentSendTool(), AgentSendToolName, AgentSendParams{
+		Label:   "tester",
 		Message: "from the wrong session",
 	}, "dispatch-other-session")
-	require.True(t, resp.IsError, "a foreign session's handle tool call must refuse")
+	require.True(t, resp.IsError, "a foreign session's tool call must refuse")
 
 	require.NoError(t, c.DeliverAgentMessage(t.Context(), AgentMessage{
 		SessionID:     handle.SessionID,

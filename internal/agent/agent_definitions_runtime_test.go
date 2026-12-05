@@ -205,13 +205,12 @@ func TestAgentDefinitionDisabled(t *testing.T) {
 		return names
 	}
 
-	t.Run("default keeps the agent and dispatch tools", func(t *testing.T) {
+	t.Run("default keeps the dispatch and review tools", func(t *testing.T) {
 		t.Parallel()
 		names := toolNames(t, newDefinitionCoordinator(t, testEnv(t), "", ""))
-		require.Contains(t, names, AgentToolName)
-		require.Contains(t, names, DispatchAgentToolName)
-		require.Contains(t, names, MessageAgentToolName)
-		require.Contains(t, names, CancelDispatchToolName)
+		require.Contains(t, names, AgentDispatchToolName)
+		require.Contains(t, names, AgentSendToolName)
+		require.Contains(t, names, AgentStopToolName)
 		require.Contains(t, names, ApplyDispatchToolName)
 		require.Contains(t, names, DismissDispatchToolName)
 	})
@@ -220,18 +219,20 @@ func TestAgentDefinitionDisabled(t *testing.T) {
 		t.Parallel()
 		names := toolNames(t, newDefinitionCoordinator(t, testEnv(t), `{"task": {"disabled": true}}`, ""))
 		require.NotContains(t, names, AgentToolName)
-		require.Contains(t, names, DispatchAgentToolName)
+		require.Contains(t, names, AgentDispatchToolName)
 	})
 
-	t.Run("no enabled dispatch agent removes the dispatch tools", func(t *testing.T) {
+	// With no dispatch agent configured, agent_dispatch stays on the
+	// palette for shared-workspace subagents, but the isolated branch has
+	// nothing to run and the review tools leave.
+	t.Run("no enabled dispatch agent removes the review tools", func(t *testing.T) {
 		t.Parallel()
 		names := toolNames(t, newDefinitionCoordinator(t, testEnv(t), `{"worker": {"disabled": true}}`, ""))
-		require.NotContains(t, names, DispatchAgentToolName)
-		require.NotContains(t, names, MessageAgentToolName)
-		require.NotContains(t, names, CancelDispatchToolName)
+		require.Contains(t, names, AgentDispatchToolName)
+		require.Contains(t, names, AgentSendToolName)
+		require.Contains(t, names, AgentStopToolName)
 		require.NotContains(t, names, ApplyDispatchToolName)
 		require.NotContains(t, names, DismissDispatchToolName)
-		require.Contains(t, names, AgentToolName)
 	})
 
 	t.Run("switching to a disabled plan agent says so", func(t *testing.T) {

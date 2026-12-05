@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,17 +20,6 @@ import (
 	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/google/uuid"
 )
-
-//go:embed templates/dispatch_tool.md
-var dispatchToolDescription string
-
-// DispatchAgentToolName is the registered name of the DispatchAgent tool.
-const DispatchAgentToolName = "dispatch_agent"
-
-// dispatchRetryBackoff paces the dispatch-delivery retry chain (#388):
-// every failed delivery attempt re-pends and re-arms the flush, so a
-// deterministic failure would otherwise loop back-to-back.
-const dispatchRetryBackoff = 2 * time.Second
 
 // dispatchResultPersistWindow bounds how long the run waits for the
 // parent turn to persist the dispatch_agent tool result before stamping
@@ -484,11 +472,12 @@ func (r dispatchRun) call(c *coordinator) SessionAgentCall {
 // agent definition to run (#433).
 const dispatchAgentParam = "agent"
 
-// dispatchAgentTool wraps the DispatchAgent tool so Info can inject the
-// live agent enum (#433): fantasy derives the parameter schema from the
-// params struct's static tags, so the dispatchable agent ids — resolved
-// from the current config at Info time — are stamped onto the agent
-// parameter here. Everything else delegates to the inner tool.
+// dispatchAgentTool wraps agent_dispatch so Info can inject the live agent
+// enum (#433) and say when an isolated workspace is available: fantasy
+// derives the parameter schema from the params struct's static tags, so
+// the dispatchable agent ids, resolved from the current config at Info
+// time, are stamped onto the agent parameter here. Everything else
+// delegates to the inner tool.
 type dispatchAgentTool struct {
 	inner fantasy.AgentTool
 	c     *coordinator
@@ -496,15 +485,25 @@ type dispatchAgentTool struct {
 
 func (t *dispatchAgentTool) Info() fantasy.ToolInfo {
 	info := t.inner.Info()
+	ids := t.c.dispatchableAgentIDs()
 	if param, ok := info.Parameters[dispatchAgentParam].(map[string]any); ok {
-		param["enum"] = t.c.dispatchableAgentIDs()
+		param["enum"] = ids
 		param["description"] = fmt.Sprintf(
-			"Agent definition to run the dispatch on: one of the dispatch agent ids in the enum. Omit to use the configured default agent (%s)",
+			"Agent definition to run an isolated dispatch on, or an external agent to dispatch to: one of the ids in the enum. Omit to use the configured default agent (%s)",
 			t.c.cfg.Config().Options.GetDispatchDefaultAgent(),
 		)
 	}
+	// An isolated workspace needs a dispatch agent behind it and the A2A
+	// host to serve it; without both the parameter only misleads.
+	if hasEnabledDispatchAgent(t.c.cfg.Config()) && t.c.a2aHost() != nil {
+		info.Description = strings.TrimSpace(info.Description) + "\n\n" + isolatedDispatchDescription
+	}
 	return info
 }
+
+// isolatedDispatchDescription documents the isolated workspace on the
+// agent_dispatch tool, appended only while it is available.
+const isolatedDispatchDescription = "`workspace: \"isolated\"` runs the subagent in its own git worktree, served over A2A, and returns a running handle instead of waiting for a first name: the worktree keeps its changes apart from yours until you decide. Its report tells you to review the result and then either keep it with `apply_dispatch` (merge, squash, or cherry-pick) or discard it with `dismiss_dispatch`. Use it for a change you do not want touching the checkout mid-turn, or for a task you want a diff to review. `agent` picks which agent definition runs it, `skills` narrows its skills, and `branch` is the base revision the worktree is cut from. `agent_send` steers and `agent_stop` cancels it by label, as for any subagent."
 
 func (t *dispatchAgentTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
 	return t.inner.Run(ctx, call)
@@ -533,7 +532,7 @@ func (c *coordinator) dispatchableAgentIDs() []string {
 	return ids
 }
 
-// dispatchableRuntime reports whether dispatch_agent can serve runtime.
+// dispatchableRuntime reports whether agent_dispatch can serve runtime.
 func dispatchableRuntime(runtime string) bool {
 	return runtime == config.AgentRuntimeBuiltin || runtime == config.AgentRuntimeA2A
 }
@@ -562,7 +561,7 @@ func (c *coordinator) resolveDispatchAgent(id string) (config.Agent, string) {
 		return refuse("agent %q is a %q agent, not a dispatch agent", id, agentCfg.Role)
 	}
 	if !dispatchableRuntime(agentCfg.Runtime) {
-		return refuse("agent %q runs on the %q runtime, which dispatch_agent cannot serve", id, agentCfg.Runtime)
+		return refuse("agent %q runs on the %q runtime, which agent_dispatch cannot serve", id, agentCfg.Runtime)
 	}
 	// A bad external definition loads but fails closed here (#434): the
 	// reason is the one the load warned with.
@@ -572,316 +571,315 @@ func (c *coordinator) resolveDispatchAgent(id string) (config.Agent, string) {
 	return agentCfg, ""
 }
 
-// dispatchTool builds the DispatchAgent tool (#64): provision a clean
-// workspace (#63), bootstrap the dispatched agent's toolchain rooted at
-// it (#62), run a backgrounded SessionAgent on an ephemeral session
-// (#48/#50), and return a running handle immediately so the main agent
-// keeps working. The tool is wrapped so Info can stamp the dispatchable
-// agent ids onto its schema (#433).
-func (c *coordinator) dispatchTool() fantasy.AgentTool {
-	inner := fantasy.NewParallelAgentTool(
-		DispatchAgentToolName,
-		dispatchToolDescription,
-		func(ctx context.Context, params DispatchAgentParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			if params.Prompt == "" {
-				return fantasy.NewTextErrorResponse("prompt is required"), nil
-			}
+// dispatchIsolated is the agent_dispatch handler for workspace "isolated"
+// (#64): it provisions a clean workspace (#63), bootstraps the dispatched
+// agent's toolchain rooted at it (#62), serves a backgrounded SessionAgent
+// on an ephemeral session over the A2A host (#48/#50), and returns the
+// running handle immediately so the main agent keeps working. Its result
+// arrives as a subagent report under the handle's name; the parent then
+// keeps the work with apply_dispatch or discards it with dismiss_dispatch.
+// An agent definition on the a2a runtime runs behind its external card
+// instead (#434), whatever the workspace: nothing is cut for it.
+func (c *coordinator) dispatchIsolated(ctx context.Context, params DispatchAgentParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	if params.Prompt == "" {
+		return fantasy.NewTextErrorResponse("prompt is required"), nil
+	}
 
-			// Every dispatch runs behind the A2A host (#347): without one
-			// wired there is no execution path, so refuse before
-			// provisioning anything.
-			if c.a2aHost() == nil {
-				return fantasy.NewTextErrorResponse("dispatch unavailable: no A2A host"), nil
-			}
+	// Every dispatch runs behind the A2A host (#347): without one
+	// wired there is no execution path, so refuse before
+	// provisioning anything.
+	if c.a2aHost() == nil {
+		return fantasy.NewTextErrorResponse("dispatch unavailable: no A2A host"), nil
+	}
 
-			// The chosen agent definition (#433): the call's agent
-			// parameter, else the configured default. Unknown, disabled,
-			// non-dispatch, and non-builtin ids are refused before
-			// anything is provisioned.
-			agentCfg, refusal := c.resolveDispatchAgent(params.Agent)
-			if refusal != "" {
-				return fantasy.NewTextErrorResponse(refusal), nil
-			}
+	// The chosen agent definition (#433): the call's agent
+	// parameter, else the configured default. Unknown, disabled,
+	// non-dispatch, and non-builtin ids are refused before
+	// anything is provisioned.
+	agentCfg, refusal := c.resolveDispatchAgent(params.Agent)
+	if refusal != "" {
+		return fantasy.NewTextErrorResponse(refusal), nil
+	}
 
-			// A runtime a2a agent runs behind its external card (#434):
-			// no worktree, no toolchain, no local agent or server — its
-			// own path from here.
-			if agentCfg.Runtime == config.AgentRuntimeA2A {
-				return c.dispatchExternal(ctx, params, call, agentCfg)
-			}
+	// A runtime a2a agent runs behind its external card (#434):
+	// no worktree, no toolchain, no local agent or server — its
+	// own path from here.
+	if agentCfg.Runtime == config.AgentRuntimeA2A {
+		return c.dispatchExternal(ctx, params, call, agentCfg)
+	}
 
-			modelType := config.SelectedModelType(params.Model)
-			switch modelType {
-			case "", config.SelectedModelTypeLarge, config.SelectedModelTypeSmall:
-				// Empty defaults to the selected definition's slot.
-			default:
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("invalid model %q: must be \"large\" or \"small\"", params.Model)), nil
-			}
-			// A pinned definition runs on its own provider and model, so
-			// a slot choice has nothing to apply to: refuse it rather
-			// than silently ignoring it (#433).
-			if modelType != "" && agentCfg.ModelRef != nil {
-				return fantasy.NewTextErrorResponse(fmt.Sprintf(
-					"agent %q pins model %s/%s; omit model",
-					agentCfg.ID, agentCfg.ModelRef.Provider, agentCfg.ModelRef.Model,
-				)), nil
-			}
+	modelType := config.SelectedModelType(params.Model)
+	switch modelType {
+	case "", config.SelectedModelTypeLarge, config.SelectedModelTypeSmall:
+		// Empty defaults to the selected definition's slot.
+	default:
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("invalid model %q: must be \"large\" or \"small\"", params.Model)), nil
+	}
+	// A pinned definition runs on its own provider and model, so
+	// a slot choice has nothing to apply to: refuse it rather
+	// than silently ignoring it (#433).
+	if modelType != "" && agentCfg.ModelRef != nil {
+		return fantasy.NewTextErrorResponse(fmt.Sprintf(
+			"agent %q pins model %s/%s; omit model",
+			agentCfg.ID, agentCfg.ModelRef.Provider, agentCfg.ModelRef.Model,
+		)), nil
+	}
 
-			sessionID := tools.GetSessionFromContext(ctx)
-			if sessionID == "" {
-				return fantasy.ToolResponse{}, errors.New("session id missing from context")
-			}
-			agentMessageID := tools.GetMessageFromContext(ctx)
-			if agentMessageID == "" {
-				return fantasy.ToolResponse{}, errors.New("agent message id missing from context")
-			}
+	sessionID := tools.GetSessionFromContext(ctx)
+	if sessionID == "" {
+		return fantasy.ToolResponse{}, errors.New("session id missing from context")
+	}
+	agentMessageID := tools.GetMessageFromContext(ctx)
+	if agentMessageID == "" {
+		return fantasy.ToolResponse{}, errors.New("agent message id missing from context")
+	}
 
-			// The parent's deny list decides what a dispatch may run
-			// with (#376): the worktree's own config must not widen it
-			// (#374). When the deny list removes every write tool there
-			// is nothing a dispatch can do, so refuse before provisioning
-			// a workspace. The check is on user policy, not the worker's
-			// palette: a definition that is read-only (#432) still
-			// dispatches.
-			disabled := c.cfg.Config().Options.DisabledTools
-			if !slices.ContainsFunc(dispatchCapabilityTools, func(name string) bool {
-				return !slices.Contains(disabled, name)
-			}) {
-				return fantasy.NewTextErrorResponse("dispatch unavailable: bash/edit/write are disabled by your configuration (disabled_tools / permissions deny)"), nil
-			}
+	// The parent's deny list decides what a dispatch may run
+	// with (#376): the worktree's own config must not widen it
+	// (#374). When the deny list removes every write tool there
+	// is nothing a dispatch can do, so refuse before provisioning
+	// a workspace. The check is on user policy, not the worker's
+	// palette: a definition that is read-only (#432) still
+	// dispatches.
+	disabled := c.cfg.Config().Options.DisabledTools
+	if !slices.ContainsFunc(dispatchCapabilityTools, func(name string) bool {
+		return !slices.Contains(disabled, name)
+	}) {
+		return fantasy.NewTextErrorResponse("dispatch unavailable: bash/edit/write are disabled by your configuration (disabled_tools / permissions deny)"), nil
+	}
 
-			provider, err := c.dispatchWorkspaceProvider()
-			if err != nil {
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("dispatch unavailable: %s", err)), nil
-			}
-			reg := c.dispatchRegistry()
+	provider, err := c.dispatchWorkspaceProvider()
+	if err != nil {
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("dispatch unavailable: %s", err)), nil
+	}
+	reg := c.dispatchRegistry()
 
-			// The concurrency cap (#390): count the slots in flight —
-			// live dispatches plus setups still provisioning — and
-			// reserve one more under the same lock, so parallel tool
-			// calls within one step cannot overshoot the cap. At the
-			// cap, refuse before provisioning anything. The slot is
-			// released by the setup-failure paths below, or by the run's
-			// teardown once the dispatch reaches a terminal state.
-			reserved, running := c.reserveDispatchSlot()
-			if !reserved {
-				limit := c.cfg.Config().Options.GetDispatchMaxConcurrent()
-				return fantasy.NewTextErrorResponse(fmt.Sprintf(
-					"dispatch at capacity: %d agents are already running (dispatch.max_concurrent=%d); wait for one to finish or cancel one",
-					running, limit,
-				)), nil
-			}
+	// The concurrency cap (#390): count the slots in flight —
+	// live dispatches plus setups still provisioning — and
+	// reserve one more under the same lock, so parallel tool
+	// calls within one step cannot overshoot the cap. At the
+	// cap, refuse before provisioning anything. The slot is
+	// released by the setup-failure paths below, or by the run's
+	// teardown once the dispatch reaches a terminal state.
+	reserved, running := c.reserveDispatchSlot()
+	if !reserved {
+		limit := c.cfg.Config().Options.GetDispatchMaxConcurrent()
+		return fantasy.NewTextErrorResponse(fmt.Sprintf(
+			"dispatch at capacity: %d agents are already running (dispatch.max_concurrent=%d); wait for one to finish or cancel one",
+			running, limit,
+		)), nil
+	}
 
-			// Provision, bootstrap, and build while the tool call is
-			// still open: every step is local and fast, and failures
-			// here are actionable tool errors rather than silent
-			// background failures. The provider owns the directory; the
-			// registry owns the entry, registered here so every setup
-			// failure below tears both down.
-			id := uuid.NewString()
-			placement, err := provider.Provision(ctx, id, dispatch.ProvisionOptions{Base: params.Branch})
-			if err != nil {
-				c.releaseDispatchSlot()
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("provision dispatch workspace: %s", err)), nil
-			}
-			entry := dispatch.Entry{
-				ID:      id,
-				Path:    placement.Path,
-				Branch:  placement.Branch,
-				Base:    placement.Base,
-				BaseSHA: placement.BaseSHA,
-				Agent:   agentCfg.ID,
-				Status:  dispatch.StatusProvisioned,
-			}
-			reg.Register(entry)
+	// Provision, bootstrap, and build while the tool call is
+	// still open: every step is local and fast, and failures
+	// here are actionable tool errors rather than silent
+	// background failures. The provider owns the directory; the
+	// registry owns the entry, registered here so every setup
+	// failure below tears both down.
+	id := uuid.NewString()
+	placement, err := provider.Provision(ctx, id, dispatch.ProvisionOptions{Base: params.Branch})
+	if err != nil {
+		c.releaseDispatchSlot()
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("provision dispatch workspace: %s", err)), nil
+	}
+	entry := dispatch.Entry{
+		ID:      id,
+		Path:    placement.Path,
+		Branch:  placement.Branch,
+		Base:    placement.Base,
+		BaseSHA: placement.BaseSHA,
+		Agent:   agentCfg.ID,
+		Status:  dispatch.StatusProvisioned,
+	}
+	reg.Register(entry)
 
-			// The dispatch outlives the turn that started it: its root
-			// context is detached from the tool call's, so the run bound
-			// to the root (#371) survives the turn's end. runDispatch's
-			// teardown cancels it, and every setup-failure path below
-			// does too. Not derived from
-			// c.dispatchCtx: in server mode that is still the request
-			// context (#419).
-			rootCtx, rootCancel := context.WithCancel(context.WithoutCancel(ctx))
+	// The dispatch outlives the turn that started it: its root
+	// context is detached from the tool call's, so the run bound
+	// to the root (#371) survives the turn's end. runDispatch's
+	// teardown cancels it, and every setup-failure path below
+	// does too. Not derived from
+	// c.dispatchCtx: in server mode that is still the request
+	// context (#419).
+	rootCtx, rootCancel := context.WithCancel(context.WithoutCancel(ctx))
 
-			// The toolchain is built on the dispatch's root (#371), not
-			// the tool call's context.
-			toolchain, err := c.BuildDispatchToolchain(rootCtx, DispatchToolchainOptions{WorkingDir: entry.Path, Agent: agentCfg.ID})
-			if err != nil {
-				rootCancel()
-				c.releaseDispatchSlot()
-				c.removeDispatch(ctx, reg, provider, entry, toolchain)
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("build dispatch toolchain: %s", err)), nil
-			}
+	// The toolchain is built on the dispatch's root (#371), not
+	// the tool call's context.
+	toolchain, err := c.BuildDispatchToolchain(rootCtx, DispatchToolchainOptions{WorkingDir: entry.Path, Agent: agentCfg.ID})
+	if err != nil {
+		rootCancel()
+		c.releaseDispatchSlot()
+		c.removeDispatch(ctx, reg, provider, entry, toolchain)
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("build dispatch toolchain: %s", err)), nil
+	}
 
-			if unknown := missingSkills(toolchain.Config(), params.Skills); len(unknown) > 0 {
-				rootCancel()
-				c.releaseDispatchSlot()
-				c.removeDispatch(ctx, reg, provider, entry, toolchain)
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("unknown skills: %s", strings.Join(unknown, ", "))), nil
-			}
+	if unknown := missingSkills(toolchain.Config(), params.Skills); len(unknown) > 0 {
+		rootCancel()
+		c.releaseDispatchSlot()
+		c.removeDispatch(ctx, reg, provider, entry, toolchain)
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("unknown skills: %s", strings.Join(unknown, ", "))), nil
+	}
 
-			builder := c.dispatchAgentBuilder
-			if builder == nil {
-				builder = c.buildDispatchedAgent
-			}
-			// The wander-kill state (#316): the enforcement ladder's hook
-			// and the run's watchdog both feed it; the run goroutine reads
-			// it to assemble the terminal result.
-			kill := &dispatchKill{}
-			killSettings := c.dispatchEnforcement(agentCfg)
-			dispatched, err := builder(ctx, dispatchAgentOptions{
-				Toolchain: toolchain,
-				AgentID:   agentCfg.ID,
-				ModelType: modelType,
-				Skills:    params.Skills,
-				// The ladder's kill rung (#316) reports here; the
-				// supervisor owns the kill (#348): the reason rides a
-				// tasks/cancel to the served dispatch, with the direct
-				// cancel as the fallback while the task ID is still
-				// unknown. The dispatched agent's ladder closure no
-				// longer cancels itself.
-				TodoKill: func(sessionID string, reason string) {
-					kill.kill(reason)
-					c.killDispatch(reg, entry.ID, reason, nil)
-				},
-				LoopStop: func(sessionID string) {
-					kill.kill(dispatch.ReasonToolLoop)
-				},
-			})
-			if err != nil {
-				rootCancel()
-				c.releaseDispatchSlot()
-				c.removeDispatch(ctx, reg, provider, entry, toolchain)
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("build dispatched agent: %s", err)), nil
-			}
-
-			// One dispatch = one ephemeral task session (#48), keyed by
-			// the tool call like the agent tool's sub-sessions.
-			taskSessionID := c.sessions.CreateAgentToolSessionID(agentMessageID, call.ID)
-			taskSession, err := c.sessions.CreateTaskSession(ctx, taskSessionID, sessionID, "Dispatched Agent")
-			if err != nil {
-				rootCancel()
-				c.releaseDispatchSlot()
-				c.removeDispatch(ctx, reg, provider, entry, toolchain)
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("create session: %s", err)), nil
-			}
-
-			// Keep the registry current from here on: #65's status card
-			// and #313's handles read these entries. The handle is assigned
-			// after the session so the assignment event carries the complete
-			// entry — handle, role, session, running state.
-			reg.SetSession(entry.ID, taskSession.ID)
-			reg.SetParentSessionID(entry.ID, sessionID)
-			reg.SetStatus(entry.ID, dispatch.StatusRunning)
-			assignedHandle, ok := reg.AssignHandle(entry.ID, params.Handle, params.Role)
-			if !ok {
-				rootCancel()
-				c.releaseDispatchSlot()
-				c.removeDispatch(ctx, reg, provider, entry, toolchain)
-				return fantasy.NewTextErrorResponse("assign dispatch handle: registry entry vanished"), nil
-			}
-			// Stamp the identity onto the owner marker too (#369): the
-			// registry dies with the process, the marker outlives it,
-			// and list and salvage tooling read the marker. Best-effort:
-			// a failed stamp costs a blank column, not a dispatch.
-			if err := provider.UpdateOwnerIdentity(entry.ID, assignedHandle, params.Role); err != nil {
-				slog.Warn("Failed to stamp dispatch handle on owner marker", "dispatch_id", entry.ID, "error", err)
-			}
-
-			run := dispatchRun{
-				reg:             reg,
-				provider:        provider,
-				entry:           entry,
-				toolchain:       toolchain,
-				agent:           dispatched.agent,
-				model:           dispatched.model,
-				providerCfg:     dispatched.providerCfg,
-				prompt:          params.Prompt,
-				sessionID:       taskSession.ID,
-				parentSessionID: sessionID,
-				contentWidth:    tools.GetContentWidthFromContext(ctx),
-				kill:            kill,
-				killSettings:    killSettings,
-				cancel:          rootCancel,
-				findings:        &dispatchFindings{},
-				holdsSlot:       true,
-			}
-
-			// Stand up the dispatch's in-process A2A server (#70) and stamp
-			// its endpoint and card on the registry entry — the in-memory
-			// discovery surface. The executor's served turns run with the
-			// dispatch's own call shaping (#71); the server dies with the
-			// run, and runDispatch owns the stop. The inactivity backstop
-			// (#360) is armed with the dispatch's resolved enforcement
-			// settings, and the kill's reason (#316) rides along (#342):
-			// an out-of-band kill surfaces on the A2A task as a Canceled
-			// status carrying it. The usage closure (#364) reads the
-			// dispatched session's final totals once the run ends, so the
-			// terminal status carries them and the parent can account for
-			// the run without sharing a database row. A start failure is a
-			// dispatch failure (#347): tear the dispatch down and report
-			// the tool error — nothing runs unserved.
-			usage := func(ctx context.Context) (Usage, error) {
-				sess, err := c.sessions.Get(ctx, taskSession.ID)
-				if err != nil {
-					return Usage{}, fmt.Errorf("get dispatch session: %w", err)
-				}
-				return Usage{
-					Model:            dispatched.model.ModelCfg.Model,
-					Provider:         dispatched.model.ModelCfg.Provider,
-					PromptTokens:     sess.PromptTokens,
-					CompletionTokens: sess.CompletionTokens,
-					Cost:             sess.Cost,
-				}, nil
-			}
-			stopServer, err := c.startDispatchServer(ctx, provider, reg, entry.ID, taskSession.ID, assignedHandle, params.Role, dispatched.agent, resolvedSkills(toolchain.Config(), params.Skills), run.call(c), run.killSettings.InactivityTimeout, run.kill.current, usage, toolchain.Questions(), toolchain.Permissions())
-			if err != nil {
-				rootCancel()
-				c.releaseDispatchSlot()
-				c.removeDispatch(ctx, reg, provider, entry, toolchain)
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("start A2A server: %s", err)), nil
-			}
-			run.stopServer = stopServer
-
-			// The dispatch runs on its root context, detached from the
-			// tool call's (#371): it lives as long as the dispatch, not
-			// the turn. The live record
-			// goes in before the run starts so teardown cancels the root
-			// and closes done exactly once per dispatch.
-			live := &liveDispatch{
-				cancel:    rootCancel,
-				sessionID: taskSession.ID,
-				agent:     dispatched.agent,
-				kill:      kill,
-				done:      make(chan struct{}),
-			}
-			c.registerLiveDispatch(entry.ID, live)
-
-			// The running handle is the start of the durable record
-			// (#355): the row exists before the run starts, so a crash
-			// at any later point leaves something to reconcile.
-			// Best-effort — a failed write never breaks a live dispatch.
-			handle := dispatch.DispatchResult{
-				DispatchID:    entry.ID,
-				Handle:        assignedHandle,
-				Agent:         entry.Agent,
-				Branch:        entry.Branch,
-				WorkspacePath: entry.Path,
-				SessionID:     taskSession.ID,
-				Status:        dispatch.StatusRunning,
-			}
-			if c.dispatchRecords != nil {
-				if err := c.dispatchRecords.RecordStarted(handle, sessionID); err != nil {
-					slog.Warn("Failed to record dispatch start", "dispatch_id", entry.ID, "error", err)
-				}
-			}
-			c.startDispatchRun(func() { c.runDispatch(rootCtx, run) })
-
-			return fantasy.NewTextResponse(handle.Render()), nil
+	builder := c.dispatchAgentBuilder
+	if builder == nil {
+		builder = c.buildDispatchedAgent
+	}
+	// The wander-kill state (#316): the enforcement ladder's hook
+	// and the run's watchdog both feed it; the run goroutine reads
+	// it to assemble the terminal result.
+	kill := &dispatchKill{}
+	killSettings := c.dispatchEnforcement(agentCfg)
+	dispatched, err := builder(ctx, dispatchAgentOptions{
+		Toolchain: toolchain,
+		AgentID:   agentCfg.ID,
+		ModelType: modelType,
+		Skills:    params.Skills,
+		// The ladder's kill rung (#316) reports here; the
+		// supervisor owns the kill (#348): the reason rides a
+		// tasks/cancel to the served dispatch, with the direct
+		// cancel as the fallback while the task ID is still
+		// unknown. The dispatched agent's ladder closure no
+		// longer cancels itself.
+		TodoKill: func(sessionID string, reason string) {
+			kill.kill(reason)
+			c.killDispatch(reg, entry.ID, reason, nil)
 		},
-	)
-	return &dispatchAgentTool{inner: inner, c: c}
+		LoopStop: func(sessionID string) {
+			kill.kill(dispatch.ReasonToolLoop)
+		},
+	})
+	if err != nil {
+		rootCancel()
+		c.releaseDispatchSlot()
+		c.removeDispatch(ctx, reg, provider, entry, toolchain)
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("build dispatched agent: %s", err)), nil
+	}
+
+	// One dispatch = one ephemeral task session (#48), keyed by
+	// the tool call like the agent tool's sub-sessions.
+	taskSessionID := c.sessions.CreateAgentToolSessionID(agentMessageID, call.ID)
+	taskSession, err := c.sessions.CreateTaskSession(ctx, taskSessionID, sessionID, "Dispatched Agent")
+	if err != nil {
+		rootCancel()
+		c.releaseDispatchSlot()
+		c.removeDispatch(ctx, reg, provider, entry, toolchain)
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("create session: %s", err)), nil
+	}
+
+	// Keep the registry current from here on: #65's status card
+	// and #313's handles read these entries. The handle is assigned
+	// after the session so the assignment event carries the complete
+	// entry — handle, role, session, running state.
+	reg.SetSession(entry.ID, taskSession.ID)
+	reg.SetParentSessionID(entry.ID, sessionID)
+	reg.SetStatus(entry.ID, dispatch.StatusRunning)
+	assignedHandle, ok := reg.AssignHandle(entry.ID, params.Handle, params.Role)
+	if !ok {
+		rootCancel()
+		c.releaseDispatchSlot()
+		c.removeDispatch(ctx, reg, provider, entry, toolchain)
+		return fantasy.NewTextErrorResponse("assign dispatch handle: registry entry vanished"), nil
+	}
+	// Stamp the identity onto the owner marker too (#369): the
+	// registry dies with the process, the marker outlives it,
+	// and list and salvage tooling read the marker. Best-effort:
+	// a failed stamp costs a blank column, not a dispatch.
+	if err := provider.UpdateOwnerIdentity(entry.ID, assignedHandle, params.Role); err != nil {
+		slog.Warn("Failed to stamp dispatch handle on owner marker", "dispatch_id", entry.ID, "error", err)
+	}
+
+	run := dispatchRun{
+		reg:             reg,
+		provider:        provider,
+		entry:           entry,
+		toolchain:       toolchain,
+		agent:           dispatched.agent,
+		model:           dispatched.model,
+		providerCfg:     dispatched.providerCfg,
+		prompt:          params.Prompt,
+		sessionID:       taskSession.ID,
+		parentSessionID: sessionID,
+		contentWidth:    tools.GetContentWidthFromContext(ctx),
+		kill:            kill,
+		killSettings:    killSettings,
+		cancel:          rootCancel,
+		findings:        &dispatchFindings{},
+		holdsSlot:       true,
+	}
+
+	// Stand up the dispatch's in-process A2A server (#70) and stamp
+	// its endpoint and card on the registry entry — the in-memory
+	// discovery surface. The executor's served turns run with the
+	// dispatch's own call shaping (#71); the server dies with the
+	// run, and runDispatch owns the stop. The inactivity backstop
+	// (#360) is armed with the dispatch's resolved enforcement
+	// settings, and the kill's reason (#316) rides along (#342):
+	// an out-of-band kill surfaces on the A2A task as a Canceled
+	// status carrying it. The usage closure (#364) reads the
+	// dispatched session's final totals once the run ends, so the
+	// terminal status carries them and the parent can account for
+	// the run without sharing a database row. A start failure is a
+	// dispatch failure (#347): tear the dispatch down and report
+	// the tool error — nothing runs unserved.
+	usage := func(ctx context.Context) (Usage, error) {
+		sess, err := c.sessions.Get(ctx, taskSession.ID)
+		if err != nil {
+			return Usage{}, fmt.Errorf("get dispatch session: %w", err)
+		}
+		return Usage{
+			Model:            dispatched.model.ModelCfg.Model,
+			Provider:         dispatched.model.ModelCfg.Provider,
+			PromptTokens:     sess.PromptTokens,
+			CompletionTokens: sess.CompletionTokens,
+			Cost:             sess.Cost,
+		}, nil
+	}
+	stopServer, err := c.startDispatchServer(ctx, provider, reg, entry.ID, taskSession.ID, assignedHandle, params.Role, dispatched.agent, resolvedSkills(toolchain.Config(), params.Skills), run.call(c), run.killSettings.InactivityTimeout, run.kill.current, usage, toolchain.Questions(), toolchain.Permissions())
+	if err != nil {
+		rootCancel()
+		c.releaseDispatchSlot()
+		c.removeDispatch(ctx, reg, provider, entry, toolchain)
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("start A2A server: %s", err)), nil
+	}
+	run.stopServer = stopServer
+
+	// The dispatch runs on its root context, detached from the
+	// tool call's (#371): it lives as long as the dispatch, not
+	// the turn. The live record
+	// goes in before the run starts so teardown cancels the root
+	// and closes done exactly once per dispatch.
+	live := &liveDispatch{
+		cancel:    rootCancel,
+		sessionID: taskSession.ID,
+		agent:     dispatched.agent,
+		kill:      kill,
+		done:      make(chan struct{}),
+	}
+	c.registerLiveDispatch(entry.ID, live)
+
+	// The running handle is the start of the durable record
+	// (#355): the row exists before the run starts, so a crash
+	// at any later point leaves something to reconcile.
+	// Best-effort — a failed write never breaks a live dispatch.
+	handle := dispatch.DispatchResult{
+		DispatchID:    entry.ID,
+		Handle:        assignedHandle,
+		Agent:         entry.Agent,
+		Branch:        entry.Branch,
+		WorkspacePath: entry.Path,
+		SessionID:     taskSession.ID,
+		Status:        dispatch.StatusRunning,
+	}
+	if c.dispatchRecords != nil {
+		if err := c.dispatchRecords.RecordStarted(handle, sessionID); err != nil {
+			slog.Warn("Failed to record dispatch start", "dispatch_id", entry.ID, "error", err)
+		}
+	}
+	c.startDispatchRun(func() { c.runDispatch(rootCtx, run) })
+
+	return fantasy.WithResponseMetadata(
+		fantasy.NewTextResponse(handle.Render()),
+		AgentDispatchResponseMetadata{Label: assignedHandle, Workspace: WorkspaceIsolated},
+	), nil
 }
 
 // dispatchEnforcement resolves the enforcement ladder a dispatched
@@ -1104,7 +1102,10 @@ func (c *coordinator) runDispatch(ctx context.Context, run dispatchRun) {
 		slog.Warn("Served dispatch carried no usage; parent cost unchanged", "child_session", run.sessionID, "parent_session", run.parentSessionID)
 	}
 
-	c.deliverDispatchResult(ctx, run.parentSessionID, terminal)
+	// Detached: the report turn is the parent's, and may run for as long
+	// as the parent keeps working. The dispatch's teardown (its slot, its
+	// A2A server, its toolchain) must not wait for it.
+	c.startDispatchRun(func() { c.deliverDispatchResult(ctx, run.parentSessionID, terminal) })
 }
 
 // persistDispatchTerminalResult records the terminal DispatchResult on
@@ -1496,179 +1497,77 @@ func (c *coordinator) assembleDispatchResult(ctx context.Context, run dispatchRu
 	return terminal
 }
 
-// deliverDispatchResult records the terminal payload for delivery to
-// the main agent (#66) and triggers the flush. The result joins the
-// parent session's pending set (#388) rather than the prompt queue:
-// a delivery that lands while the parent is busy waits there — outside
-// the queue the user's Esc, Cancel, and ClearQueue tear through — and
-// is delivered on the next idle, so the parent always sees the
-// findings and the diff. This is the in-process Phase 1 stand-in for
-// #71's A2A terminal status message; the payload shape is identical
-// either way.
+// deliverDispatchResult hands a finished dispatch's result to the parent as
+// a subagent report (#388): it folds into a turn in progress or starts
+// one, and a busy parent queues it. That is upstream's report path, so a
+// report is never lost: one that cannot wake the session is recorded in
+// the transcript, and one the queue drops is written rather than
+// forgotten. The durable record is stamped delivered once the report is
+// in the transcript, so a restart does not re-deliver it. Shutdown starts
+// no parent delivery turn (#372): the terminal result is already recorded.
 //
-// The ctx is deliberately not carried into the delivery turn: it still
-// carries the dispatch tool call's RunID, which the delivery must not
-// echo (a queued delivery under that RunID suppresses or duplicates
-// the tool call's terminal RunComplete in `crush run`).
+// The report turn runs to completion before this returns, so the callers
+// that must not wait on the parent's turn (the dispatch's own teardown,
+// startup reconcile) call it detached. A dispatch's ctx is its root, which
+// still carries the dispatching tool call's RunID and is canceled by the
+// dispatch's teardown: the report turn keeps neither, so it is never taken
+// for the tool call's run and it outlives the dispatch it reports on.
 func (c *coordinator) deliverDispatchResult(ctx context.Context, parentSessionID string, terminal dispatch.DispatchResult) {
-	// Shutdown starts no parent delivery turn (#372): the run above
-	// already recorded its terminal result and status, and a turn here
-	// would run against a coordinator that is canceling everything.
 	if c.shuttingDown.Load() {
 		slog.Debug("Dispatch result delivery skipped: shutting down", "parent_session", parentSessionID, "dispatch_id", terminal.DispatchID)
 		return
 	}
-	c.liveDispatchMu.Lock()
-	if c.pendingResults == nil {
-		c.pendingResults = make(map[string][]dispatch.DispatchResult)
+	ctx = WithRunID(context.WithoutCancel(ctx), "")
+	if _, err := c.sessions.Get(ctx, parentSessionID); err != nil {
+		slog.Debug("Dispatch result dropped: parent session is gone", "parent_session", parentSessionID, "dispatch_id", terminal.DispatchID)
+		return
 	}
-	c.pendingResults[parentSessionID] = append(c.pendingResults[parentSessionID], terminal)
-	c.liveDispatchMu.Unlock()
-	c.flushPendingResults(parentSessionID)
+	report := dispatchReport(terminal)
+	// The record is stamped when the report reaches the transcript: a
+	// report queued behind a busy parent is not delivered yet, and a
+	// restart before its turn runs re-delivers it. The queue's verdict
+	// marks that moment; a report that started a turn at once is already
+	// recorded when the run returns.
+	stamp := func(bool) { c.recordDelivered([]dispatch.DispatchResult{terminal}) }
+	// A coordinator without a main agent has nobody to wake; the report
+	// goes straight to the transcript, where the model reads it next turn.
+	if c.currentAgent() == nil {
+		c.recordReport(parentSessionID, report)
+		c.recordDelivered([]dispatch.DispatchResult{terminal})
+		return
+	}
+	// A turn that ran to completion persisted the report itself; a
+	// queued one stamps through the queue's verdict, and a turn that
+	// failed after writing the report is caught by the transcript check
+	// deliverReport falls back to.
+	result, err := c.runReport(withDeliveryConsumed(ctx, stamp), parentSessionID, report)
+	if err != nil {
+		slog.Error("Failed to wake the session with a dispatch report",
+			"label", report.Label, "session", parentSessionID, "error", err)
+		if !c.reportRecorded(ctx, parentSessionID, report) {
+			c.recordReport(parentSessionID, report)
+		}
+	}
+	if (err == nil && result != nil) || c.reportRecorded(ctx, parentSessionID, report) {
+		c.recordDelivered([]dispatch.DispatchResult{terminal})
+	}
 }
 
-// flushPendingResults delivers every pending dispatch result for
-// parentSessionID in one hidden turn (#388). It is called when a result
-// lands in the pending set and every time a run on the parent session
-// ends; while the parent is busy it leaves the results pending, and a
-// parent session that no longer exists drops them, logged.
-//
-// The turn is attempted on a detached goroutine: the pending results
-// are handed to it up front, and only a run that returns a non-nil
-// result with no error counts as delivered — an error puts them back
-// into the pending set and re-arms the flush, while a nil result with
-// no error means the turn was queued behind a busy session, in which
-// case the queued (system-delivery) call now owns the delivery and
-// nothing is re-pended.
-//
-// Either way the durable records (#355) are stamped delivered only
-// where the payload reaches the parent: a turn that runs now stamps on
-// its success, and a queued call stamps on the queue's verdict.
-func (c *coordinator) flushPendingResults(parentSessionID string) {
-	agent := c.currentAgent()
-	if agent == nil {
-		return
+// dispatchReport shapes a terminal result as the report the parent reads.
+// The label is the handle the parent addressed the dispatch by, so
+// agent_send and agent_stop names match the report.
+func dispatchReport(terminal dispatch.DispatchResult) message.SubAgentReport {
+	return message.SubAgentReport{
+		Label:  terminal.Handle,
+		Output: terminal.TerminalMessage(),
+		Failed: terminal.Status == dispatch.StatusFailed || terminal.Status == dispatch.StatusKilled,
 	}
-	if c.shuttingDown.Load() {
-		// Shutdown is canceling everything (#372): a delivery turn
-		// must not start here either. The results stay pending, and
-		// the process exit disposes of them (#355 owns persistence).
-		return
-	}
-	if agent.HasPendingWork(parentSessionID) {
-		// Busy: the next run end on this session re-arms the flush.
-		return
-	}
-	if _, err := c.sessions.Get(context.Background(), parentSessionID); err != nil {
-		c.liveDispatchMu.Lock()
-		pending := c.pendingResults[parentSessionID]
-		delete(c.pendingResults, parentSessionID)
-		c.liveDispatchMu.Unlock()
-		for _, terminal := range pending {
-			slog.Debug("Pending dispatch result dropped: parent session is gone", "parent_session", parentSessionID, "dispatch_id", terminal.DispatchID)
-		}
-		return
-	}
-
-	c.liveDispatchMu.Lock()
-	pending := c.pendingResults[parentSessionID]
-	delete(c.pendingResults, parentSessionID)
-	c.liveDispatchMu.Unlock()
-	if len(pending) == 0 {
-		return
-	}
-
-	// One turn for every result that stacked up while the parent was
-	// busy: each payload's terminal message in order.
-	var prompt strings.Builder
-	for _, terminal := range pending {
-		prompt.WriteString(terminal.TerminalMessage())
-		prompt.WriteString("\n\n")
-	}
-
-	// The delivered stamp (#355), once per flush. A turn the parent
-	// turned busy for in the window before Run is queued as a
-	// system-delivery call, and only the queue knows when it reaches
-	// the parent, so the stamp rides the call's OnConsumed (#351).
-	// True means the queue dequeued the call into its own turn, which
-	// persists the payload as the parent's next input. False means a
-	// removal path dropped it unrun; the records stay unstamped and the
-	// next startup's reconcile re-delivers them. Stamping at enqueue
-	// instead would lose a payload that a crash caught still queued.
-	// The once covers the summarize continuation, which re-queues a
-	// running call: a delivery turn cut by a summary can report
-	// consumed and also return delivered.
-	var stampOnce sync.Once
-	stampDelivered := func() {
-		stampOnce.Do(func() { c.recordDelivered(pending) })
-	}
-	onConsumed := func(consumed bool) {
-		if !consumed {
-			slog.Warn("Queued dispatch result delivery dropped; the next start re-delivers it", "parent_session", parentSessionID, "results", len(pending))
-			return
-		}
-		// The verdict fires under the parent session's queue lock, so
-		// the database write runs detached; the spawn seam (#422) lets
-		// a test's reaper join it.
-		c.startDispatchRun(stampDelivered)
-	}
-
-	c.startDispatchRun(func() {
-		// Detached: the flush caller (a dispatch goroutine or a run-end
-		// hook) must not block on the delivery turn. Riding the spawn seam
-		// (#422) keeps it a plain goroutine in production while letting a
-		// test's reaper join it, so no delivery turn races the test's
-		// TempDir removal. WithoutCancel: the
-		// dispatch goroutine's context ends when deliverDispatchResult
-		// returns, and the delivered turn must outlive it. The hidden
-		// marker keeps the injected prompt out of the chat UI — the
-		// agent block (#65) is the visible surface for dispatch state —
-		// and WithRunID("") strips the tool call's RunID so the
-		// delivery's terminal event is never mistaken for the tool
-		// call's. The system-delivery marker keeps the queued call (if
-		// the parent turned busy in the window before Run) alive across
-		// queue clears, and the queued call reports its fate to the
-		// delivered stamp above.
-		runCtx := message.WithHiddenUserMessage(
-			WithRunID(withDeliveryConsumed(WithSystemDelivery(context.WithoutCancel(context.Background())), onConsumed), ""),
-		)
-		result, err := c.run(runCtx, nil, nil, parentSessionID, prompt.String())
-		switch {
-		case err == nil && result != nil:
-			// Delivered: stamp the durable records (#355) so a restart
-			// never re-delivers a payload the parent has already seen.
-			stampDelivered()
-		case err == nil && result == nil:
-			// The turn was queued behind a busy session; the queued
-			// system-delivery call owns the delivery now, and its
-			// OnConsumed verdict owns the stamp.
-		default:
-			slog.Error("Dispatch result delivery failed; pended for retry", "parent_session", parentSessionID, "error", err)
-			c.liveDispatchMu.Lock()
-			if c.pendingResults == nil {
-				c.pendingResults = make(map[string][]dispatch.DispatchResult)
-			}
-			c.pendingResults[parentSessionID] = append(c.pendingResults[parentSessionID], pending...)
-			c.liveDispatchMu.Unlock()
-			// The run-end hook that fires inside c.run raced this
-			// re-pend; arm the flush again so the retry is not lost
-			// until the next unrelated run end. A busy parent no-ops.
-			// The delay keeps a deterministic failure (a provider that
-			// is not configured, a model that will not resolve) from
-			// spinning the retry chain hot: every failed attempt
-			// re-pends and re-arms, so an instantly-failing run with no
-			// pause loops at full tilt, an Error line per turn.
-			time.AfterFunc(dispatchRetryBackoff, func() {
-				c.flushPendingResults(parentSessionID)
-			})
-		}
-	})
 }
 
-// recordDelivered stamps the durable record of every result in
-// delivered (#355), so a restart never re-delivers a payload the parent
-// has already seen. A no-op without records wired; a failed stamp is
-// logged and leaves that record for the next startup's reconcile.
+// recordDelivered stamps the durable record of every result in delivered
+// (#355), so a restart never re-delivers a payload the parent has already
+// seen. A no-op without records wired; a failed stamp is logged and leaves
+// that record for the next startup's reconcile.
 func (c *coordinator) recordDelivered(delivered []dispatch.DispatchResult) {
 	c.liveDispatchMu.Lock()
 	records := c.dispatchRecords
@@ -1805,7 +1704,9 @@ func (c *coordinator) ReconcileDispatchDeliveries(ctx context.Context) {
 		// reloaded card renders, in either workspace mode (#410, #421).
 		// The parent's tool result was written long ago, so one look.
 		c.persistDispatchTerminalResult(ctx, u.ParentSessionID, u.Result.SessionID, 0, u.Result)
-		c.deliverDispatchResult(ctx, u.ParentSessionID, u.Result)
+		// Detached: this runs at startup, before the UI loads, and the
+		// report turn is a full turn of the parent's model.
+		c.startDispatchRun(func() { c.deliverDispatchResult(ctx, u.ParentSessionID, u.Result) })
 	}
 }
 

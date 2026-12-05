@@ -20,8 +20,8 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/chat"
 )
 
-// addDispatchBlock appends an assistant message carrying a
-// dispatch_agent tool call into the parent transcript through the live
+// addDispatchBlock appends an assistant message carrying an isolated
+// agent_dispatch tool call into the parent transcript through the live
 // event path — the dispatch flavor of addAgentBlock — and mirrors it
 // into the stub workspace, so an inspect round-trip's parent reload
 // rebuilds the same block.
@@ -34,8 +34,8 @@ func addDispatchBlock(t *testing.T, m *UI, ws *inspectWorkspace, messageID, tool
 		Parts: []message.ContentPart{
 			message.ToolCall{
 				ID:       toolCallID,
-				Name:     agent.DispatchAgentToolName,
-				Input:    `{"prompt":"implement the login form with validation"}`,
+				Name:     agent.AgentDispatchToolName,
+				Input:    `{"prompt":"implement the login form with validation","label":"login","workspace":"isolated"}`,
 				Finished: true,
 			},
 		},
@@ -128,7 +128,7 @@ func TestUpdatedToolEventFlipsDispatchCardTerminal(t *testing.T) {
 	require.NoError(t, err)
 	m.Update(pubsub.Event[message.Message]{
 		Type:    pubsub.CreatedEvent,
-		Payload: toolMsg(message.ToolResult{ToolCallID: inspectCallID, Name: agent.DispatchAgentToolName, Content: string(handleJSON)}),
+		Payload: toolMsg(message.ToolResult{ToolCallID: inspectCallID, Name: agent.AgentDispatchToolName, Content: string(handleJSON)}),
 	})
 	// The running handle alone is a static "working": without a live
 	// snapshot nothing proves the dispatch is still going, so the card
@@ -150,7 +150,7 @@ func TestUpdatedToolEventFlipsDispatchCardTerminal(t *testing.T) {
 		Type: pubsub.UpdatedEvent,
 		Payload: toolMsg(message.ToolResult{
 			ToolCallID: inspectCallID,
-			Name:       agent.DispatchAgentToolName,
+			Name:       agent.AgentDispatchToolName,
 			Content:    string(handleJSON),
 			Metadata:   string(terminalJSON),
 		}),

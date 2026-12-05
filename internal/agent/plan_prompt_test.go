@@ -56,7 +56,7 @@ func TestPlanPromptListsConfiguredTools(t *testing.T) {
 	// Interactive: subagents report back on their own, so the detached
 	// pair is advertised and the blocking tool is not.
 	require.Contains(t, buildPrompt(t, true),
-		"Your available tools are: agent, glob, grep, ls, lsp_call_hierarchy, lsp_definition, lsp_symbols, question, sourcegraph, view.")
+		"Your available tools are: agent_dispatch, agent_send, agent_status, agent_stop, glob, grep, ls, lsp_call_hierarchy, lsp_definition, lsp_symbols, question, sourcegraph, view.")
 
 	// Headless: nothing is left to receive a later report, so delegation
 	// blocks instead, and there is nobody to answer a question.
@@ -70,6 +70,5 @@ func TestPlanPromptListsConfiguredTools(t *testing.T) {
 	cfg.SetupAgents()
 	systemPrompt := buildPrompt(t, true)
 	require.Contains(t, systemPrompt,
-		"Your available tools are: agent, glob, grep, ls, lsp_call_hierarchy, lsp_definition, lsp_symbols, sourcegraph, view.")
-	require.NotContains(t, systemPrompt, "ls, question,")
+		"Your available tools are: agent_dispatch, agent_send, agent_status, agent_stop, glob, grep, ls, lsp_call_hierarchy, lsp_definition, lsp_symbols, sourcegraph, view.")
 }

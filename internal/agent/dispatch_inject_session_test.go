@@ -681,7 +681,6 @@ func TestOnConsumedTrueOnSummarizeDequeue(t *testing.T) {
 		Prompt:            "dispatch payload queued behind the summary",
 		HiddenUserMessage: true,
 		NonInteractive:    true,
-		systemDelivery:    true,
 		OnConsumed:        rec.record,
 	})
 

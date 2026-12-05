@@ -5,25 +5,17 @@ package agent
 // follows the watchdog's kill path — record the reason, cancel the
 // dispatched agent — while leaving the dispatch's root context alive so
 // terminal assembly can still capture the salvage diff. The model-facing
-// front door is the cancel_dispatch tool; the human's is the UI binding.
+// front door is agent_stop on an isolated dispatch; the human's is the UI
+// binding.
 
 import (
 	"context"
-	_ "embed"
 	"fmt"
 	"log/slog"
 	"strings"
 
-	"charm.land/fantasy"
-
 	"github.com/charmbracelet/crush/internal/dispatch"
 )
-
-//go:embed templates/cancel_dispatch.md
-var cancelDispatchToolDescription string
-
-// CancelDispatchToolName is the registered name of the CancelDispatch tool.
-const CancelDispatchToolName = "cancel_dispatch"
 
 // CancelDispatchParams are the CancelDispatch tool's arguments. Address
 // the agent by dispatch ID or by its @handle (#313); exactly one is
@@ -188,36 +180,4 @@ func (c *coordinator) cancelDispatchRun(entryID string) {
 	if live.agent != nil {
 		live.agent.Cancel(live.sessionID)
 	}
-}
-
-// cancelDispatchTool builds the CancelDispatch tool (#373): the model's
-// front door for stopping one dispatched agent mid-run, next to the
-// dispatch_agent tool that starts them. The call is scoped to the
-// session it runs in (#559) and refuses without one.
-func (c *coordinator) cancelDispatchTool() fantasy.AgentTool {
-	return fantasy.NewAgentTool(
-		CancelDispatchToolName,
-		cancelDispatchToolDescription,
-		func(ctx context.Context, params CancelDispatchParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			ref := params.DispatchID
-			if ref == "" {
-				ref = params.Handle
-			}
-			if ref == "" {
-				return fantasy.NewTextErrorResponse("dispatch_id or handle is required"), nil
-			}
-			caller, err := dispatchCallerSession(ctx, CancelDispatchToolName)
-			if err != nil {
-				return fantasy.NewTextErrorResponse(err.Error()), nil
-			}
-			if err := c.CancelDispatch(ctx, caller, ref); err != nil {
-				return fantasy.NewTextErrorResponse(err.Error()), nil
-			}
-			named := params.DispatchID
-			if named == "" {
-				named = "@" + dispatch.HandleSlug(params.Handle)
-			}
-			return fantasy.NewTextResponse(fmt.Sprintf("Canceling dispatched agent %s. Its run ends killed with reason %q; the workspace is preserved for the re-dispatch-or-dismiss decision.", named, dispatch.ReasonCanceled)), nil
-		},
-	)
 }
