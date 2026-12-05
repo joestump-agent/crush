@@ -1518,7 +1518,8 @@ func (c *coordinator) buildModelFromSelection(ctx context.Context, modelCfg conf
 		OAuth:        providerCfg.OAuthToken != nil,
 		ProviderName: providerCfg.Name,
 
-		SystemPromptPrefix: providerCfg.SystemPromptPrefix,
+		SystemPromptPrefix:    providerCfg.SystemPromptPrefix,
+		SessionAffinityHeader: providerCfg.SessionAffinityHeader,
 	}, nil
 }
 

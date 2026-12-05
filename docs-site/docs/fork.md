@@ -84,6 +84,7 @@ Smaller things you notice in the terminal rather than in a config file.
 | --- | --- |
 | `allowed_commands` | Re-allow specific commands the [blocklist](/configuration/permissions#blocked-commands) normally denies, without disabling the blocklist. Still subject to permission approval. |
 | `channel_enabled` | Turn an MCP server into a channel from `crush.json`, rather than only via the `--channels` flag. |
+| `session_affinity_header` | Send the session hash in one more header a gateway routes on, e.g. `x-litellm-session-id` for LiteLLM session affinity. Upstream catwalk already carries this field per provider; the fork reads it, and lets `crush.json` set it. See [Session affinity headers](/configuration/providers#session-affinity-headers). |
 | `embeddings` block | Configure the semantic-search embedding provider from `crush.json` or `crushrc`. |
 | Config reload on reconnect | Reconnecting an MCP server re-reads config from disk, so an edit takes effect without a restart. |
 | Current time in the prompt | The system prompt carries the current time, which is what makes relative scheduling ("every weekday at 9") work. |

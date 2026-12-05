@@ -56,6 +56,8 @@ Flags:
       --extra-header key value      add an HTTP header (repeatable)
       --extra-body JSON             merge a JSON object into request bodies
       --provider-options JSON       merge a provider-specific JSON object
+      --session-affinity-header name
+                                    extra header carrying the session hash
 ```
 
 ```bash
@@ -77,6 +79,12 @@ If `OPENAI_ORG_ID` is unset, the header is simply not sent.
 
 `--extra-body` is a non-expanding JSON passthrough. Put env-driven values in
 `--extra-header`, `--api-key`, or `--base-url`, all of which do expand.
+
+`--session-affinity-header` names one more header that carries the session
+hash, beside `x-session-id` and `x-session-affinity`; for example
+`--session-affinity-header x-litellm-session-id` for a LiteLLM gateway with
+`session_affinity` routing. See
+[Session affinity headers](/configuration/providers#session-affinity-headers).
 
 ### `provider remove`
 
