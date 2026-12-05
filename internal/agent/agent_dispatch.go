@@ -92,7 +92,7 @@ type AgentSendResponseMetadata struct {
 // runs on the same provider whatever the session's model is by then.
 type AgentDispatchResponseMetadata struct {
 	Label string `json:"label"`
-	// Workspace is where the dispatch runs; "isolized" marks a worktree
+	// Workspace is where the dispatch runs; "isolated" marks a worktree
 	// dispatch whose result the parent reviews with apply_dispatch or
 	// dismiss_dispatch.
 	Workspace string `json:"workspace,omitempty"`

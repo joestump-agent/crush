@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,11 +20,6 @@ import (
 	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/google/uuid"
 )
-
-// dispatchRetryBackoff paces the dispatch-delivery retry chain (#388):
-// every failed delivery attempt re-pends and re-arms the flush, so a
-// deterministic failure would otherwise loop back-to-back.
-const dispatchRetryBackoff = 2 * time.Second
 
 // dispatchResultPersistWindow bounds how long the run waits for the
 // parent turn to persist the dispatch_agent tool result before stamping
@@ -478,14 +472,12 @@ func (r dispatchRun) call(c *coordinator) SessionAgentCall {
 // agent definition to run (#433).
 const dispatchAgentParam = "agent"
 
-// dispatchAgentTool wraps the DispatchAgent tool so Info can inject the
-// live agent enum (#433): fantasy derives the parameter schema from the
-// params struct's static tags, so the dispatchable agent ids — resolved
-// from the current config at Info time — are stamped onto the agent
-// parameter here. Everything else delegates to the inner tool.
-// dispatchAgentTool wraps agent_dispatch so its agent parameter advertises
-// the configured dispatch agent ids, and its description says when an
-// isolated workspace is available.
+// dispatchAgentTool wraps agent_dispatch so Info can inject the live agent
+// enum (#433) and say when an isolated workspace is available: fantasy
+// derives the parameter schema from the params struct's static tags, so
+// the dispatchable agent ids, resolved from the current config at Info
+// time, are stamped onto the agent parameter here. Everything else
+// delegates to the inner tool.
 type dispatchAgentTool struct {
 	inner fantasy.AgentTool
 	c     *coordinator
@@ -579,19 +571,15 @@ func (c *coordinator) resolveDispatchAgent(id string) (config.Agent, string) {
 	return agentCfg, ""
 }
 
-// dispatchTool builds the DispatchAgent tool (#64): provision a clean
-// workspace (#63), bootstrap the dispatched agent's toolchain rooted at
-// it (#62), run a backgrounded SessionAgent on an ephemeral session
-// (#48/#50), and return a running handle immediately so the main agent
-// keeps working. The tool is wrapped so Info can stamp the dispatchable
-// agent ids onto its schema (#433).
-// dispatchIsolated is the agent_dispatch handler for workspace "isolated":
-// it cuts a git worktree for the subagent, serves the run over the A2A
-// host, and returns the running handle. Its result arrives as a subagent
-// report under the handle's name; the parent then keeps the work with
-// apply_dispatch or discards it with dismiss_dispatch. An agent definition
-// on the a2a runtime runs behind its external card instead (#434), whatever
-// the workspace: nothing is cut for it.
+// dispatchIsolated is the agent_dispatch handler for workspace "isolated"
+// (#64): it provisions a clean workspace (#63), bootstraps the dispatched
+// agent's toolchain rooted at it (#62), serves a backgrounded SessionAgent
+// on an ephemeral session over the A2A host (#48/#50), and returns the
+// running handle immediately so the main agent keeps working. Its result
+// arrives as a subagent report under the handle's name; the parent then
+// keeps the work with apply_dispatch or discards it with dismiss_dispatch.
+// An agent definition on the a2a runtime runs behind its external card
+// instead (#434), whatever the workspace: nothing is cut for it.
 func (c *coordinator) dispatchIsolated(ctx context.Context, params DispatchAgentParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
 	if params.Prompt == "" {
 		return fantasy.NewTextErrorResponse("prompt is required"), nil
@@ -1576,6 +1564,10 @@ func dispatchReport(terminal dispatch.DispatchResult) message.SubAgentReport {
 	}
 }
 
+// recordDelivered stamps the durable record of every result in delivered
+// (#355), so a restart never re-delivers a payload the parent has already
+// seen. A no-op without records wired; a failed stamp is logged and leaves
+// that record for the next startup's reconcile.
 func (c *coordinator) recordDelivered(delivered []dispatch.DispatchResult) {
 	c.liveDispatchMu.Lock()
 	records := c.dispatchRecords

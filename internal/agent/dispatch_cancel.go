@@ -5,11 +5,11 @@ package agent
 // follows the watchdog's kill path — record the reason, cancel the
 // dispatched agent — while leaving the dispatch's root context alive so
 // terminal assembly can still capture the salvage diff. The model-facing
-// front door is the cancel_dispatch tool; the human's is the UI binding.
+// front door is agent_stop on an isolated dispatch; the human's is the UI
+// binding.
 
 import (
 	"context"
-	_ "embed"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -181,8 +181,3 @@ func (c *coordinator) cancelDispatchRun(entryID string) {
 		live.agent.Cancel(live.sessionID)
 	}
 }
-
-// cancelDispatchTool builds the CancelDispatch tool (#373): the model's
-// front door for stopping one dispatched agent mid-run, next to the
-// dispatch_agent tool that starts them. The call is scoped to the
-// session it runs in (#559) and refuses without one.
