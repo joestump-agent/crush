@@ -20,8 +20,8 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/chat"
 )
 
-// addDispatchBlock appends an assistant message carrying a
-// dispatch_agent tool call into the parent transcript through the live
+// addDispatchBlock appends an assistant message carrying an isolated
+// agent_dispatch tool call into the parent transcript through the live
 // event path — the dispatch flavor of addAgentBlock — and mirrors it
 // into the stub workspace, so an inspect round-trip's parent reload
 // rebuilds the same block.
@@ -35,7 +35,7 @@ func addDispatchBlock(t *testing.T, m *UI, ws *inspectWorkspace, messageID, tool
 			message.ToolCall{
 				ID:       toolCallID,
 				Name:     agent.AgentDispatchToolName,
-				Input:    `{"prompt":"implement the login form with validation"}`,
+				Input:    `{"prompt":"implement the login form with validation","label":"login","workspace":"isolated"}`,
 				Finished: true,
 			},
 		},
