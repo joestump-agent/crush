@@ -24,6 +24,8 @@ type Querier interface {
 	DeleteSession(ctx context.Context, id string) error
 	DeleteSessionFiles(ctx context.Context, sessionID string) error
 	DeleteSessionMessages(ctx context.Context, sessionID string) error
+	DeleteSkillsDisabled(ctx context.Context, name string) error
+	DeleteSkillsEnabled(ctx context.Context, name string) error
 	FailA2ADispatch(ctx context.Context, arg FailA2ADispatchParams) (int64, error)
 	FinishA2ADispatch(ctx context.Context, arg FinishA2ADispatchParams) (int64, error)
 	GetA2ADispatch(ctx context.Context, dispatchID string) (A2aDispatch, error)
@@ -36,6 +38,7 @@ type Querier interface {
 	GetHourDayHeatmap(ctx context.Context) ([]GetHourDayHeatmapRow, error)
 	GetLastAssistantMessageBySession(ctx context.Context, sessionID string) (Message, error)
 	GetLastSession(ctx context.Context) (Session, error)
+	GetLatestFileVersionByPath(ctx context.Context, path string) (int64, error)
 	GetMessage(ctx context.Context, id string) (Message, error)
 	GetRecentActivity(ctx context.Context) ([]GetRecentActivityRow, error)
 	GetSessionByID(ctx context.Context, id string) (Session, error)
@@ -47,13 +50,20 @@ type Querier interface {
 	GetUsageByModel(ctx context.Context) ([]GetUsageByModelRow, error)
 	InsertMCPDisabledServer(ctx context.Context, name string) error
 	InsertMCPEnabledServer(ctx context.Context, name string) error
+	InsertSkillsDisabled(ctx context.Context, name string) error
+	InsertSkillsEnabled(ctx context.Context, name string) error
 	ListA2ATasks(ctx context.Context, arg ListA2ATasksParams) ([]A2aTask, error)
 	ListAllChildSessions(ctx context.Context) ([]Session, error)
 	// Backs prompt history when no session is open. Needs
 	// idx_messages_role_created_at to seek rather than scan the table.
+	// Child sessions are excluded: a subagent's task prompt is a user
+	// message too, but the user never typed it, so it has no place in the
+	// prompt history.
 	ListAllUserMessages(ctx context.Context) ([]Message, error)
 	ListChildSessions(ctx context.Context, parentSessionID sql.NullString) ([]Session, error)
-	ListFilesByPath(ctx context.Context, path string) ([]File, error)
+	// Returns the IDs of every session below the given one (sub-agent and
+	// title sessions, and their own children), excluding the session itself.
+	ListDescendantSessionIDs(ctx context.Context, parentSessionID sql.NullString) ([]string, error)
 	ListFilesBySession(ctx context.Context, sessionID string) ([]File, error)
 	ListLatestSessionFiles(ctx context.Context, sessionID string) ([]File, error)
 	ListMCPDisabledServers(ctx context.Context) ([]string, error)
@@ -68,6 +78,8 @@ type Querier interface {
 	ListNonTerminalA2ATasks(ctx context.Context) ([]A2aTask, error)
 	ListSessionReadFiles(ctx context.Context, sessionID string) ([]ReadFile, error)
 	ListSessions(ctx context.Context) ([]Session, error)
+	ListSkillsDisabled(ctx context.Context) ([]string, error)
+	ListSkillsEnabled(ctx context.Context) ([]string, error)
 	ListUndeliveredA2ADispatches(ctx context.Context) ([]A2aDispatch, error)
 	// Backs prompt history, which steps back one entry at a time.
 	ListUserMessagesBySession(ctx context.Context, sessionID string) ([]Message, error)
@@ -79,6 +91,9 @@ type Querier interface {
 	UpdateA2ATask(ctx context.Context, arg UpdateA2ATaskParams) (int64, error)
 	UpdateA2ATaskIfVersion(ctx context.Context, arg UpdateA2ATaskIfVersionParams) (int64, error)
 	UpdateMessage(ctx context.Context, arg UpdateMessageParams) error
+	// channel is deliberately not written here: SetSessionChannel owns the
+	// binding, so a load-modify-Save cycle with a stale session cannot
+	// clobber the channel the coordinator just set.
 	UpdateSession(ctx context.Context, arg UpdateSessionParams) (Session, error)
 	UpdateSessionTitleAndUsage(ctx context.Context, arg UpdateSessionTitleAndUsageParams) error
 	UpsertA2ADispatch(ctx context.Context, arg UpsertA2ADispatchParams) error

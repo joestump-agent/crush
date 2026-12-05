@@ -80,8 +80,20 @@ func isolateGlobalConfig() func() {
 // Not parallel — it reads process env that the xdgIsolated tests
 // mutate with t.Setenv.
 func TestGlobalConfigIsolated(t *testing.T) {
-	root := os.Getenv("CRUSH_GLOBAL_CONFIG")
-	require.NotEmpty(t, root, "TestMain must set CRUSH_GLOBAL_CONFIG")
+	// A fresh throwaway tree, not TestMain's: sibling tests persist
+	// global toggles (an MCP server enabled for the repository), and
+	// this test is about the isolation itself, not what they wrote.
+	root := t.TempDir()
+	for envVar, dir := range map[string]string{
+		"CRUSH_GLOBAL_CONFIG": filepath.Join(root, "config", "crush"),
+		"CRUSH_GLOBAL_DATA":   filepath.Join(root, "data", "crush"),
+		"CRUSH_CACHE_DIR":     filepath.Join(root, "cache"),
+		"CRUSH_SKILLS_DIR":    filepath.Join(root, "skills"),
+		"XDG_CONFIG_HOME":     filepath.Join(root, "config"),
+	} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		t.Setenv(envVar, dir)
+	}
 
 	// The lookups config.Init merges on top of the working dir all
 	// have to land inside the throwaway tree, not the developer's
@@ -89,7 +101,7 @@ func TestGlobalConfigIsolated(t *testing.T) {
 	// redirecting HOME, since home.Dir caches os.UserHomeDir at init.
 	require.True(t, strings.HasPrefix(config.GlobalConfig(), root),
 		"GlobalConfig %q escaped the test tree", config.GlobalConfig())
-	for _, dir := range config.GlobalSkillsDirs() {
+	for _, dir := range config.GlobalSkillsDirs(nil) {
 		require.Equal(t, os.Getenv("CRUSH_SKILLS_DIR"), dir,
 			"GlobalSkillsDirs reached outside the test tree")
 	}
@@ -97,7 +109,7 @@ func TestGlobalConfigIsolated(t *testing.T) {
 	// An empty working dir plus the isolated globals means an empty
 	// config. A non-zero count here is the host's crush.json leaking
 	// in, which is what makes MCP servers get spawned for real.
-	cfg, err := config.Init(t.TempDir(), "", false)
+	cfg, err := config.Init(t.Context(), t.TempDir(), "", false)
 	require.NoError(t, err)
 	require.Empty(t, cfg.Config().MCP, "host MCP servers leaked into the test config")
 	require.Empty(t, cfg.Config().LSP, "host LSP servers leaked into the test config")

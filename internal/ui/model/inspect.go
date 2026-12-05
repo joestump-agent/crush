@@ -63,6 +63,10 @@ type inspectRestoreMsg struct {
 	scrollIdx  int
 	scrollLine int
 	follow     bool
+	// transcripts holds the nested agent sessions behind messages, so
+	// the restored parent gets its sub-agent blocks back in the same
+	// step (steer logs, nested tools) rather than after a second pass.
+	transcripts map[string][]message.Message
 }
 
 // inspectWindow holds one in-flight inspect transition: the seq it was
@@ -125,7 +129,7 @@ func (m *UI) clearInspectState() {
 func (m *UI) agentBlocks() []agentBlockRef {
 	refs := make([]agentBlockRef, 0, 4)
 	for i := range m.chat.Len() {
-		item := m.chat.ItemAt(i)
+		item := m.chat.MessageItemAt(i)
 		if item == nil {
 			continue
 		}
@@ -174,7 +178,7 @@ func (m *UI) liveAgentSessionIDs() []string {
 func (m *UI) liveDispatchSessionIDs() map[string]bool {
 	ids := make(map[string]bool, 4)
 	for i := range m.chat.Len() {
-		block, ok := m.chat.ItemAt(i).(*chat.DispatchToolMessageItem)
+		block, ok := m.chat.MessageItemAt(i).(*chat.DispatchToolMessageItem)
 		if ok && block.IsLive() && block.DispatchSessionID() != "" {
 			ids[block.DispatchSessionID()] = true
 		}
@@ -187,7 +191,7 @@ func (m *UI) liveDispatchSessionIDs() map[string]bool {
 // type-checks only the selected item — the help views are rebuilt on
 // every render, so they must never walk the transcript (#412).
 func (m *UI) selectedAgentBlock() bool {
-	switch m.chat.ItemAt(m.chat.Selected()).(type) {
+	switch m.chat.MessageItemAt(m.chat.Selected()).(type) {
 	case *chat.DispatchToolMessageItem, *chat.AgentToolMessageItem:
 		return true
 	default:
@@ -295,7 +299,8 @@ func (m *UI) handleInspectDrill() tea.Cmd {
 		return util.ReportInfo("No live sub-agents to inspect")
 	}
 	m.chat.SetSelected(liveRefs[0].index)
-	return tea.Batch(m.chat.ScrollToSelected(), m.enterInspect(liveRefs[0]))
+	m.chat.ScrollToSelected()
+	return m.enterInspect(liveRefs[0])
 }
 
 // enterInspect captures the parent's scroll position and live-agent ring
@@ -380,20 +385,11 @@ func (m *UI) handleInspectLoaded(msg inspectSessionLoadedMsg) tea.Cmd {
 		m.inspectTask = nil
 	}
 
-	// Liveness comes from the ring captured off the parent's blocks at
-	// entry: when cycling, the chat holds the previous child, not them.
-	live := slices.Contains(m.inspectRing, msg.sess.ID)
-
 	cmd := m.setSessionMessages(msg.messages)
 	// The viewed transcript is read-only (#407): a form it carries must
 	// not take focus or start a turn on the parent. Applied after
 	// setSessionMessages so any surface the rebuild focused is blurred.
 	m.chat.SetA2UIReadOnly(true)
-	if live {
-		// A running child keeps its spinners going; setSessionMessages
-		// gates the animation clock on the parent's busy state.
-		m.chat.SetAnimationsAllowed(true)
-	}
 	for _, event := range buffer {
 		if replayed := m.upsertSessionMessage(event); replayed != nil {
 			cmd = tea.Batch(cmd, replayed)
@@ -428,14 +424,38 @@ func (m *UI) exitInspect() tea.Cmd {
 			return inspectFetchFailedMsg{seq: seq, err: err}
 		}
 		return inspectRestoreMsg{
-			seq:        seq,
-			sessionID:  parentID,
-			messages:   msgs,
-			scrollIdx:  scroll[0],
-			scrollLine: scroll[1],
-			follow:     follow,
+			seq:         seq,
+			sessionID:   parentID,
+			messages:    msgs,
+			scrollIdx:   scroll[0],
+			scrollLine:  scroll[1],
+			follow:      follow,
+			transcripts: m.loadNestedTranscripts(context.Background(), msgs),
 		}
 	}
+}
+
+// setSessionMessagesWithTranscripts is setSessionMessages plus the
+// nested agent transcripts behind it: the sub-agent blocks get their
+// nested tools and steer logs back before the chat is indexed.
+func (m *UI) setSessionMessagesWithTranscripts(msgs []message.Message, transcripts map[string][]message.Message) tea.Cmd {
+	cmd := m.setSessionMessages(msgs)
+	if len(transcripts) == 0 {
+		return cmd
+	}
+	items := make([]chat.MessageItem, 0, m.chat.Len())
+	for i := range m.chat.Len() {
+		if item := m.chat.MessageItemAt(i); item != nil {
+			items = append(items, item)
+		}
+	}
+	m.loadNestedToolCalls(items, transcripts)
+	for _, item := range items {
+		if _, ok := item.(chat.NestedToolContainer); ok {
+			m.chat.UpdateNestedToolIDs(item.ID())
+		}
+	}
+	return cmd
 }
 
 // handleInspectRestore swaps the parent transcript back in, replays
@@ -454,18 +474,18 @@ func (m *UI) handleInspectRestore(msg inspectRestoreMsg) tea.Cmd {
 	}
 	buffer := m.inspectWindow.events
 	m.inspectWindow = nil
-	cmds := []tea.Cmd{m.setSessionMessages(msg.messages)}
+	cmds := []tea.Cmd{m.setSessionMessagesWithTranscripts(msg.messages, msg.transcripts)}
 	for _, event := range buffer {
 		if cmd := m.upsertSessionMessage(event); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	}
 	if msg.follow {
-		cmds = append(cmds, m.chat.ScrollToBottom())
+		m.chat.ScrollToBottom()
 	} else {
-		cmds = append(cmds, m.chat.ScrollToIndex(msg.scrollIdx))
+		m.chat.ScrollToIndex(msg.scrollIdx)
 		if msg.scrollLine > 0 {
-			cmds = append(cmds, m.chat.ScrollBy(msg.scrollLine))
+			m.chat.ScrollBy(msg.scrollLine)
 		}
 	}
 	m.invalidateFrames()

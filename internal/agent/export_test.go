@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/charmbracelet/crush/internal/agent/tools"
@@ -180,7 +180,7 @@ func NewDispatchHarness(t *testing.T, model fantasy.LanguageModel, settings conf
 	t.Helper()
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	// A delivery turn stays a detached run: join it before the env's
 	// cleanup closes the database and deletes the directory (#422).
 	reapDispatchRuns(t, c)
@@ -208,7 +208,7 @@ func NewDispatchHarness(t *testing.T, model fantasy.LanguageModel, settings conf
 
 	h := &DispatchHarness{c: c, terminal: make(map[string]int)}
 
-	c.dispatchAgentBuilder = func(ctx context.Context, opts dispatchAgentOptions) (*dispatchedAgent, error) {
+	c.dispatchAgentBuilder = func(ctx context.Context, opts dispatchAgentOptions) (*dispatchAgent, error) {
 		// The toolchain ships its own todos tool and the helper appends
 		// one too; keep exactly one.
 		toolset := slices.DeleteFunc(slices.Clone(opts.Toolchain.Tools()), func(tool fantasy.AgentTool) bool {
@@ -218,7 +218,7 @@ func NewDispatchHarness(t *testing.T, model fantasy.LanguageModel, settings conf
 			withTodoKill(opts.TodoKill),
 			withLoopStop(opts.LoopStop),
 		}, toolset...)
-		return &dispatchedAgent{
+		return &dispatchAgent{
 			agent:       dispatched,
 			model:       Model{Model: model, CatwalkCfg: catwalkModelCfg()},
 			providerCfg: config.ProviderConfig{},
@@ -292,7 +292,7 @@ func (h *DispatchHarness) ParentSessionID() string { return h.parentID }
 // parent's when the toolchain is.
 func (h *DispatchHarness) PromptingPermissions(t *testing.T) permission.Service {
 	t.Helper()
-	svc := permission.NewPermissionService(t.TempDir(), false, nil)
+	svc := newTestPermissionService(t.TempDir(), false, nil)
 	h.c.permissions = svc
 	return svc
 }
@@ -384,22 +384,6 @@ func (h *DispatchHarness) DispatchTo(t *testing.T, agentID, prompt, handle, call
 func (h *DispatchHarness) DispatchBranchCount(t *testing.T) int {
 	t.Helper()
 	return dispatchBranchCount(t, h.c.cfg.WorkingDir())
-}
-
-// SubAgentParams is the exported alias of the sub-agent turn's
-// parameters, so the external test package can drive runSubAgentOverA2A
-// (#392) with the same shape the tools build.
-type SubAgentParams = subAgentParams
-
-// RunSubAgentOverA2A drives one sub-agent turn through the A2A runtime
-// on c — the production path the agentic_fetch tool uses (#392). The
-// coordinator must have a DispatchHost wired.
-func RunSubAgentOverA2A(c Coordinator, ctx context.Context, params SubAgentParams) (fantasy.ToolResponse, error) {
-	co, ok := c.(*coordinator)
-	if !ok {
-		return fantasy.ToolResponse{}, errors.New("coordinator is not *agent.coordinator")
-	}
-	return co.runSubAgentOverA2A(ctx, params)
 }
 
 // NewSubAgentMock builds a mock SessionAgent whose Run delegates to

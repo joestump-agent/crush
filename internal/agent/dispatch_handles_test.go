@@ -256,9 +256,9 @@ func TestHandleSurfacesDoNotProvisionWorkspace(t *testing.T) {
 
 	_, err = os.Stat(filepath.Join(env.workingDir, ".crush"))
 	require.True(t, os.IsNotExist(err), "a handle read must not create .crush")
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	provider, collector := c.dispatchProvider, c.dispatchCollector
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	require.Nil(t, provider)
 	require.Nil(t, collector)
 }
@@ -268,7 +268,7 @@ func TestHandleSurfacesDoNotProvisionWorkspace(t *testing.T) {
 // unknown-handle error, without provisioning anything (#370).
 func TestHandleSurfacesInNonGitDirectory(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	require.Nil(t, c.DispatchLive(""))
 	_, ok := c.DispatchByHandle("", "ghost")

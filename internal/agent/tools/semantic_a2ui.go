@@ -233,7 +233,8 @@ func searchHitMeta(r semanticSearchHit) string {
 	if r.Symbol != "" {
 		parts = append(parts, r.Symbol)
 	}
-	parts = append(parts,
+	parts = append(
+		parts,
 		fmt.Sprintf("lines %d–%d", r.StartLine+1, r.EndLine+1),
 		fmt.Sprintf("%s %.3f", scoreMeter(r.Score), r.Score),
 	)
@@ -292,7 +293,8 @@ func semanticIndexSurface(workingDir string, indexed, skipped, failed, total int
 				head += fmt.Sprintf(" — first %d shown", len(errs))
 			}
 		}
-		extra = append(extra,
+		extra = append(
+			extra,
 			a2ui.Component{ID: divID, Divider: &a2ui.DividerComponent{}},
 			a2uiHeading(errHeadID, head, a2ui.TextVariantH5),
 			a2ui.Component{ID: listID, List: &a2ui.ListComponent{

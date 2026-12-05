@@ -3,6 +3,7 @@ package chat
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/message"
@@ -12,7 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newTestUserItem(text string, createdAt int64) *UserMessageItem {
+// newTestChannelUserItem builds a UserMessageItem carrying text and a creation
+// timestamp, with a real attachments renderer, for the channel render tests.
+func newTestChannelUserItem(text string, createdAt int64) *UserMessageItem {
 	sty := styles.CharmtonePantera()
 	msg := &message.Message{
 		ID:        "test-id",
@@ -44,7 +47,7 @@ func TestRawRender_ChannelMessageBody(t *testing.T) {
 
 	text := `<channel source="signal" sender="+15551234567" sender_name="Alice" time="14:30">Hello from Signal!</channel>`
 
-	item := newTestUserItem(text, 0)
+	item := newTestChannelUserItem(text, 0)
 	out := ansi.Strip(item.RawRender(80))
 
 	// Body should be rendered as markdown, not raw XML.
@@ -66,7 +69,7 @@ func TestRawRender_ChannelMessageSourceOnlyBody(t *testing.T) {
 
 	text := `<channel source="signal">Just the source, no sender or time.</channel>`
 
-	item := newTestUserItem(text, 1752456000)
+	item := newTestChannelUserItem(text, 1752456000)
 	out := ansi.Strip(item.RawRender(80))
 
 	require.Contains(t, out, "Just the source")
@@ -82,7 +85,7 @@ func TestRawRender_ChannelMessageMalformed(t *testing.T) {
 
 	text := `<channel source="signal" sender="broken`
 
-	item := newTestUserItem(text, 0)
+	item := newTestChannelUserItem(text, 0)
 	out := ansi.Strip(item.RawRender(80))
 
 	require.NotEmpty(t, out)
@@ -96,7 +99,7 @@ func TestRawRender_NormalMessage(t *testing.T) {
 
 	text := `This is a normal user message.`
 
-	item := newTestUserItem(text, 0)
+	item := newTestChannelUserItem(text, 0)
 	out := ansi.Strip(item.RawRender(80))
 
 	require.Contains(t, out, "This is a normal user message.")
@@ -112,7 +115,7 @@ func TestRawRender_ChannelMessageEmptyBody(t *testing.T) {
 
 	text := `<channel source="signal" sender="+15551234567" sender_name="Bob" time="09:15"></channel>`
 
-	item := newTestUserItem(text, 0)
+	item := newTestChannelUserItem(text, 0)
 	out := ansi.Strip(item.RawRender(80))
 
 	require.NotContains(t, out, "<channel")
@@ -127,7 +130,7 @@ func TestRawRender_ChannelMessageSenderFallbackBody(t *testing.T) {
 
 	text := `<channel source="signal" sender="+15559876543">Fallback sender</channel>`
 
-	item := newTestUserItem(text, 0)
+	item := newTestChannelUserItem(text, 0)
 	out := ansi.Strip(item.RawRender(80))
 
 	require.Contains(t, out, "Fallback sender")
@@ -255,7 +258,7 @@ func TestChannelInfo_RenderHasSectionHeader(t *testing.T) {
 func TestUserMessageItemCopyIconRenderedFocused(t *testing.T) {
 	t.Parallel()
 
-	item := newTestUserItem("hello **world**", 0)
+	item := newTestChannelUserItem("hello **world**", 0)
 	item.SetFocused(true)
 
 	const width = 40
@@ -282,13 +285,13 @@ func TestUserMessageItemCopyIconSuppressed(t *testing.T) {
 	t.Parallel()
 
 	// Unfocused: icon hidden.
-	unfocused := newTestUserItem("hello world", 0)
+	unfocused := newTestChannelUserItem("hello world", 0)
 	unfocused.RawRender(40)
 	require.Equal(t, -1, unfocused.copyIconRow,
 		"unfocused message must not render the copy icon")
 
 	// Empty content: nothing to copy.
-	empty := newTestUserItem("", 0)
+	empty := newTestChannelUserItem("", 0)
 	empty.SetFocused(true)
 	empty.RawRender(40)
 	require.Equal(t, -1, empty.copyIconRow,
@@ -305,7 +308,7 @@ func TestUserMessageItemCopyIconStaysWithinWidth(t *testing.T) {
 	t.Parallel()
 
 	for _, width := range []int{30, 80, 120} {
-		item := newTestUserItem("hello **world** with a longer line of text that wraps", 0)
+		item := newTestChannelUserItem("hello **world** with a longer line of text that wraps", 0)
 		item.SetFocused(true)
 		rendered := item.RawRender(width)
 
@@ -325,7 +328,7 @@ func TestUserMessageItemCopyIconStaysWithinWidth(t *testing.T) {
 func TestUserMessageItemCopyIconClick(t *testing.T) {
 	t.Parallel()
 
-	item := newTestUserItem("copy my **prompt**", 0)
+	item := newTestChannelUserItem("copy my **prompt**", 0)
 	item.SetFocused(true)
 	item.RawRender(40)
 	require.GreaterOrEqual(t, item.copyIconRow, 0)
@@ -360,7 +363,7 @@ func TestUserMessageItemCopyIconClick(t *testing.T) {
 func TestUserMessageItemCopyIconCoexistsWithLinkSpan(t *testing.T) {
 	t.Parallel()
 
-	item := newTestUserItem("see the docs at https://example.com/guide", 0)
+	item := newTestChannelUserItem("see the docs at https://example.com/guide", 0)
 	item.SetFocused(true)
 
 	const width = 40
@@ -391,4 +394,48 @@ func TestUserMessageItemCopyIconCoexistsWithLinkSpan(t *testing.T) {
 		item.copyIconColStart+MessageLeftPaddingTotal, item.copyIconRow)
 	require.True(t, iconHandled, "click on the copy icon must be handled")
 	require.NotNil(t, iconCmd, "click on the copy icon must produce the copy command")
+}
+
+// TestExtractMessageItems_ChannelInfoOnlyWithMetadata verifies the info line
+// is added below a channel message only when there is metadata to show, so a
+// malformed or bare element does not leave a blank row in the chat.
+func TestExtractMessageItems_ChannelInfoOnlyWithMetadata(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	extract := func(text string, createdAt int64) []MessageItem {
+		msg := &message.Message{
+			ID:        "test-id",
+			Role:      message.User,
+			CreatedAt: createdAt,
+			Parts:     []message.ContentPart{message.TextContent{Text: text}},
+		}
+		return ExtractMessageItems(&sty, msg, nil, "")
+	}
+
+	require.Len(t, extract(`<channel source="signal" sender_name="Alice">hi</channel>`, 0), 2)
+	// No attributes and no CreatedAt: nothing to show.
+	require.Len(t, extract(`<channel>hi</channel>`, 0), 1)
+	// Malformed element: no info line either.
+	require.Len(t, extract(`<channel source="signal">unterminated`, 1752456000), 1)
+	// CreatedAt alone is enough for an "at HH:MM:SS" line.
+	require.Len(t, extract(`<channel>hi</channel>`, 1752456000), 2)
+}
+
+func TestFormatChannelTime(t *testing.T) {
+	t.Parallel()
+
+	const epoch = int64(1752456000)
+	want := time.Unix(epoch, 0).Format(time.TimeOnly)
+	rfc := time.Unix(epoch, 0).UTC().Format(time.RFC3339)
+
+	require.Equal(t, want, formatChannelTime(rfc, 0), "RFC 3339 is reformatted to local HH:MM:SS")
+	require.Equal(t, want, formatChannelTime("1752456000", 0), "epoch seconds")
+	require.Equal(t, want, formatChannelTime("1752456000000", 0), "epoch milliseconds")
+	require.Equal(t, want, formatChannelTime("", epoch), "empty falls back to CreatedAt")
+	require.Empty(t, formatChannelTime("", 0))
+	// Values that are not timestamps are shown as the server sent them.
+	require.Equal(t, "14:30", formatChannelTime("14:30", epoch))
+	require.Equal(t, "1430", formatChannelTime("1430", 0), "short numbers are not treated as epochs")
+	require.Equal(t, "yesterday", formatChannelTime(" yesterday ", 0))
 }

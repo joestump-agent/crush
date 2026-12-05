@@ -89,12 +89,12 @@ func newLiveDispatchFixture(t *testing.T) *liveDispatchFixture {
 
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	f := &liveDispatchFixture{
 		c: c,
 		parent: &recordingPermissionService{
-			Service: permission.NewPermissionService(t.TempDir(), false, nil),
+			Service: newTestPermissionService(t.TempDir(), false, nil),
 		},
 		agent: &blockingDispatchAgent{
 			dispatchTestAgent: dispatchTestAgent{
@@ -107,9 +107,9 @@ func newLiveDispatchFixture(t *testing.T) *liveDispatchFixture {
 	c.permissions = f.parent
 	t.Cleanup(f.releaseAgent)
 
-	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchedAgent, error) {
+	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchAgent, error) {
 		f.toolchain = opts.Toolchain
-		return &dispatchedAgent{
+		return &dispatchAgent{
 			agent:       f.agent,
 			model:       f.agent.model,
 			providerCfg: config.ProviderConfig{ID: "test-provider"},
@@ -229,8 +229,8 @@ func TestDispatchTeardownCancelsRootAndDropsRecord(t *testing.T) {
 	f := newLiveDispatchFixture(t)
 
 	require.Eventually(t, func() bool {
-		f.c.dispatchMu.Lock()
-		defer f.c.dispatchMu.Unlock()
+		f.c.liveDispatchMu.Lock()
+		defer f.c.liveDispatchMu.Unlock()
 		live, ok := f.c.liveDispatches[f.handle.DispatchID]
 		return ok &&
 			live.sessionID == f.handle.SessionID &&
@@ -248,8 +248,8 @@ func TestDispatchTeardownCancelsRootAndDropsRecord(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond, "dispatch never reached a terminal status")
 
 	require.Eventually(t, func() bool {
-		f.c.dispatchMu.Lock()
-		defer f.c.dispatchMu.Unlock()
+		f.c.liveDispatchMu.Lock()
+		defer f.c.liveDispatchMu.Unlock()
 		_, ok := f.c.liveDispatches[f.handle.DispatchID]
 		return !ok
 	}, 10*time.Second, 10*time.Millisecond, "liveDispatches entry not dropped at teardown")
@@ -273,15 +273,15 @@ func TestDispatchTeardownCancelsRootAndDropsRecord(t *testing.T) {
 func TestDispatchSetupFailureCancelsRoot(t *testing.T) {
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	parent := &recordingPermissionService{
-		Service: permission.NewPermissionService(t.TempDir(), false, nil),
+		Service: newTestPermissionService(t.TempDir(), false, nil),
 	}
 	c.permissions = parent
 
 	var toolchain *DispatchToolchain
-	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchedAgent, error) {
+	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchAgent, error) {
 		toolchain = opts.Toolchain
 		return nil, errors.New("boom")
 	}

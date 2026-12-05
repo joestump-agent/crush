@@ -44,17 +44,19 @@ type UserMessageItem struct {
 	message     *message.Message
 	sty         *styles.Styles
 
-	// hyperlinks holds the OSC 8 hyperlink spans found in the last
-	// rendered content, so a plain click on a link opens it in the
-	// browser (terminals defer link clicks to the app under mouse
-	// reporting; see parseHyperlinkSpans).
 	hyperlinks []hyperlinkSpan
 
-	// Click-to-copy icon geometry, recorded during RawRender so
-	// HandleMouseClickCmd can hit-test without re-deriving the layout.
+	// copyIconRow and copyIconCol* locate the click-to-copy glyph on
+	// the rendered item, so a chat-relative mouse click can hit it.
 	copyIconRow      int
 	copyIconColStart int
 	copyIconColEnd   int
+}
+
+// newAttachmentRenderer builds the renderer user messages use to draw their
+// attachments.
+func newAttachmentRenderer(sty *styles.Styles) *attachments.Renderer {
+	return attachments.NewRenderer(sty.Attachments)
 }
 
 // NewUserMessageItem creates a new UserMessageItem.
@@ -71,10 +73,9 @@ func NewUserMessageItem(sty *styles.Styles, message *message.Message, attachment
 	}
 }
 
-// Finished implements list.Item. User messages are immutable once
-// submitted, so the entry is always safe to freeze.
-func (m *UserMessageItem) Finished() bool {
-	return true
+// Message returns the message the item renders.
+func (m *UserMessageItem) Message() *message.Message {
+	return m.message
 }
 
 // RawRender implements [MessageItem].
@@ -82,85 +83,103 @@ func (m *UserMessageItem) RawRender(width int) string {
 	cappedWidth := cappedMessageWidth(width)
 
 	content, height, ok := m.getCachedRender(cappedWidth)
-	if !ok {
-		msgContent := strings.TrimSpace(m.message.Content().Text)
+	// cache hit
+	if ok {
+		return m.renderDecorated(content, height, cappedWidth)
+	}
 
-		// Check if this is a skill invocation (loaded_skill XML)
-		if strings.HasPrefix(msgContent, "<loaded_skill>") {
-			content = m.renderSkillInvocation(msgContent, cappedWidth)
-		} else if strings.HasPrefix(msgContent, "<channel") {
-			// Check if this is a channel-originated message.
-			content = m.renderChannelMessage(msgContent, cappedWidth)
-		} else {
-			renderer := common.UserMarkdownRenderer(m.sty, cappedWidth)
-			mu := common.LockMarkdownRenderer(renderer)
+	msgContent := strings.TrimSpace(m.message.Content().Text)
 
-			mu.Lock()
-			result, err := renderer.Render(msgContent)
-			mu.Unlock()
-
-			if err != nil {
-				content = msgContent
-			} else {
-				content = strings.TrimSuffix(result, "\n")
-			}
-
-			// Carry the prompt editor's @file / /skill colours into the
-			// posted message, so a token does not lose its highlight the
-			// moment it leaves the editor.
-			content = highlightPromptTokens(content, m.sty)
-
-			if len(m.message.BinaryContent()) > 0 {
-				attachmentsStr := m.renderAttachments(cappedWidth)
-				if content == "" {
-					content = attachmentsStr
-				} else {
-					content = strings.Join([]string{content, "", attachmentsStr}, "\n")
-				}
-			}
-		}
-
+	// Check if this is a skill invocation (loaded_skill XML)
+	if strings.HasPrefix(msgContent, "<loaded_skill>") {
+		content = m.renderSkillInvocation(msgContent, cappedWidth)
 		height = lipgloss.Height(content)
 		m.setCachedRender(content, cappedWidth, height)
+		return m.renderHighlighted(content, cappedWidth, height)
 	}
 
-	// Click-to-copy icon: right-aligned ⎘ appended to the last content
-	// line, shown only while the message item is focused (selected).
-	// The icon copies the raw Markdown source via HandleMouseClickCmd.
-	m.copyIconRow = -1
-	msgText := strings.TrimSpace(m.message.Content().Text)
-	if msgText != "" && m.focused {
-		icon := m.sty.Messages.AssistantCopyIcon.Render(assistantCopyIcon)
-		iconWidth := lipgloss.Width(icon)
-		m.copyIconRow = height - 1
-		head := ""
-		lastLine := content
-		if idx := strings.LastIndex(content, "\n"); idx >= 0 {
-			head = content[:idx+1]
-			lastLine = content[idx+1:]
-		}
-		// The icon hugs the right edge of the item: pad (or truncate)
-		// the last line so the icon's rightmost cell lands on the item
-		// width, keeping the line within width so the compositor does
-		// not clip it and a chat-relative mouse x can reach it.
-		iconCol := max(cappedWidth-iconWidth, 0)
-		if w := lipgloss.Width(lastLine); w > iconCol {
-			lastLine = ansi.Truncate(lastLine, iconCol, "")
-		} else {
-			lastLine += strings.Repeat(" ", iconCol-w)
-		}
-		m.copyIconColStart = iconCol
-		m.copyIconColEnd = iconCol + iconWidth
-		content = head + lastLine + icon
+	// Check if this is a channel-originated message.
+	if strings.HasPrefix(msgContent, "<channel") {
+		content = m.renderChannelMessage(msgContent, cappedWidth)
 		height = lipgloss.Height(content)
+		m.setCachedRender(content, cappedWidth, height)
+		return m.renderHighlighted(content, cappedWidth, height)
 	}
 
-	// Index hyperlink spans for click-to-open. Parsing after the copy
-	// icon is appended keeps span rows/cols aligned with the on-screen
-	// content (the icon overwrites trailing padding on the last line,
-	// which never intersects a link span).
+	renderer := common.UserMarkdownRenderer(m.sty, cappedWidth)
+	mu := common.LockMarkdownRenderer(renderer)
+
+	mu.Lock()
+	result, err := renderer.Render(msgContent)
+	mu.Unlock()
+
+	if err != nil {
+		content = msgContent
+	} else {
+		content = strings.TrimSuffix(result, "\n")
+	}
+
+	// Carry the prompt editor's @file / /skill colours into the posted
+	// message, so a token does not lose its highlight the moment it
+	// leaves the editor.
+	content = highlightPromptTokens(content, m.sty)
+
+	if len(m.message.BinaryContent()) > 0 {
+		attachmentsStr := m.renderAttachments(cappedWidth)
+		if content == "" {
+			content = attachmentsStr
+		} else {
+			content = strings.Join([]string{content, "", attachmentsStr}, "\n")
+		}
+	}
+
+	height = lipgloss.Height(content)
+	m.setCachedRender(content, cappedWidth, height)
+	return m.renderDecorated(content, height, cappedWidth)
+}
+
+// renderDecorated applies what does not belong in the render cache: the
+// focus-only click-to-copy glyph, then the hyperlink index, which must
+// be parsed from the on-screen content so span rows and columns line up
+// with it (the glyph overwrites trailing padding on the last line, which
+// never intersects a link span).
+func (m *UserMessageItem) renderDecorated(content string, height, cappedWidth int) string {
+	content, height = m.appendCopyIcon(content, height, cappedWidth)
 	m.hyperlinks = parseHyperlinkSpans(content)
 	return m.renderHighlighted(content, cappedWidth, height)
+}
+
+// appendCopyIcon right-aligns the click-to-copy glyph on the last content
+// line while the item is focused, and records where it landed. The icon
+// hugs the right edge of the item: the last line is padded (or truncated)
+// so the icon's rightmost cell lands on the item width, keeping the line
+// within width so the compositor does not clip it and a chat-relative
+// mouse x can reach it.
+func (m *UserMessageItem) appendCopyIcon(content string, height, cappedWidth int) (string, int) {
+	m.copyIconRow = -1
+	msgText := strings.TrimSpace(m.message.Content().Text)
+	if msgText == "" || !m.focused {
+		return content, height
+	}
+	icon := m.sty.Messages.AssistantCopyIcon.Render(assistantCopyIcon)
+	iconWidth := lipgloss.Width(icon)
+	m.copyIconRow = height - 1
+	head := ""
+	lastLine := content
+	if idx := strings.LastIndex(content, "\n"); idx >= 0 {
+		head = content[:idx+1]
+		lastLine = content[idx+1:]
+	}
+	iconCol := max(cappedWidth-iconWidth, 0)
+	if w := lipgloss.Width(lastLine); w > iconCol {
+		lastLine = ansi.Truncate(lastLine, iconCol, "")
+	} else {
+		lastLine += strings.Repeat(" ", iconCol-w)
+	}
+	m.copyIconColStart = iconCol
+	m.copyIconColEnd = iconCol + iconWidth
+	content = head + lastLine + icon
+	return content, lipgloss.Height(content)
 }
 
 // renderSkillInvocation renders a loaded_skill XML as a special UI element.
@@ -168,7 +187,7 @@ func (m *UserMessageItem) renderSkillInvocation(content string, width int) strin
 	var skill skillInvocation
 	if err := xml.Unmarshal([]byte(content), &skill); err != nil {
 		// If parsing fails, just render as markdown
-		renderer := common.MarkdownRenderer(m.sty, width)
+		renderer := common.UserMarkdownRenderer(m.sty, width)
 		mu := common.LockMarkdownRenderer(renderer)
 
 		mu.Lock()
@@ -200,7 +219,7 @@ func (m *UserMessageItem) renderChannelMessage(raw string, width int) string {
 		return ""
 	}
 
-	renderer := common.MarkdownRenderer(m.sty, width)
+	renderer := common.UserMarkdownRenderer(m.sty, width)
 	mu := common.LockMarkdownRenderer(renderer)
 	mu.Lock()
 	result, err := renderer.Render(body)
@@ -213,7 +232,7 @@ func (m *UserMessageItem) renderChannelMessage(raw string, width int) string {
 
 // fallbackRender renders text as plain markdown when XML parsing fails.
 func (m *UserMessageItem) fallbackRender(content string, width int) string {
-	renderer := common.MarkdownRenderer(m.sty, width)
+	renderer := common.UserMarkdownRenderer(m.sty, width)
 	mu := common.LockMarkdownRenderer(renderer)
 	mu.Lock()
 	result, err := renderer.Render(content)
@@ -246,11 +265,7 @@ func (m *UserMessageItem) Render(width int) string {
 	} else {
 		prefix = m.sty.Messages.UserBlurred.Render()
 	}
-	lines := strings.Split(m.RawRender(width), "\n")
-	for i, line := range lines {
-		lines[i] = prefix + line
-	}
-	out := strings.Join(lines, "\n")
+	out := prefixLines(m.RawRender(width), prefix)
 	if useCache {
 		m.setCachedPrefixedRender(out, width, key)
 	}
@@ -267,15 +282,22 @@ func (m *UserMessageItem) renderAttachments(width int) string {
 	var attachments []message.Attachment
 	for _, at := range m.message.BinaryContent() {
 		attachments = append(attachments, message.Attachment{
-			FileName:       at.Path,
-			MimeType:       at.MIMEType,
-			Kind:           at.Kind,
-			PromptArgCount: at.PromptArgCount,
+			FileName: at.Path,
+			MimeType: at.MIMEType,
 		})
 	}
 	// This message is already posted, so the attachment can't be removed;
 	// don't render the remove button.
 	return m.attachments.Render(attachments, false, false, width)
+}
+
+// HandleKeyEvent implements KeyEventHandler.
+func (m *UserMessageItem) HandleKeyEvent(key tea.KeyMsg) (bool, tea.Cmd) {
+	if k := key.String(); k == "c" || k == "y" {
+		text := m.message.Content().Text
+		return true, common.CopyToClipboard(text, "Message copied to clipboard")
+	}
+	return false, nil
 }
 
 // HandleMouseClick implements [list.MouseClickable]. Defers to
@@ -304,15 +326,6 @@ func (m *UserMessageItem) HandleMouseClickCmd(btn ansi.MouseButton, x, y int) (b
 	}
 	if url := spanAt(m.hyperlinks, y, x-MessageLeftPaddingTotal); url != "" {
 		return true, openURL(url)
-	}
-	return false, nil
-}
-
-// HandleKeyEvent implements KeyEventHandler.
-func (m *UserMessageItem) HandleKeyEvent(key tea.KeyMsg) (bool, tea.Cmd) {
-	if k := key.String(); k == "c" || k == "y" {
-		text := m.message.Content().Text
-		return true, common.CopyToClipboard(text, "Message copied to clipboard")
 	}
 	return false, nil
 }

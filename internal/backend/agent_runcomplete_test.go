@@ -9,6 +9,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/app"
+	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/dispatch"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/proto"
@@ -47,12 +48,24 @@ func (c *errorCoordinator) QueuedPrompts(string) int                          { 
 func (c *errorCoordinator) QueuedPromptsList(string) []string                 { return nil }
 func (c *errorCoordinator) ClearQueue(string)                                 {}
 func (c *errorCoordinator) ListCronTasks(string) []scheduler.Task             { return nil }
+func (c *errorCoordinator) AddNote(string, string)                            {}
 func (c *errorCoordinator) Summarize(context.Context, string) error           { return nil }
 func (c *errorCoordinator) Model() agent.Model                                { return agent.Model{} }
 func (c *errorCoordinator) UpdateModels(context.Context) error                { return nil }
 func (c *errorCoordinator) SetInteractive(context.Context, bool) error        { return nil }
 func (c *errorCoordinator) SetMainAgent(string) error                         { return nil }
+func (c *errorCoordinator) MainAgent() string                                 { return "" }
 func (c *errorCoordinator) GenerateTitle(context.Context, string, string)     {}
+func (c *errorCoordinator) SetHostContext(proto.HostContext)                  {}
+func (c *errorCoordinator) HostContext() proto.HostContext                    { return proto.HostContext{} }
+
+func (c *errorCoordinator) SessionModel(context.Context, string) (agent.Model, error) {
+	return agent.Model{}, nil
+}
+
+func (c *errorCoordinator) SetSessionModel(context.Context, string, config.SelectedModel) error {
+	return nil
+}
 
 // insertRunCompleteWorkspace installs a workspace backed by a real
 // app.App (so the runCompletions broker exists) with the given
@@ -173,4 +186,8 @@ func (c *errorCoordinator) DeliverAgentMessage(ctx context.Context, msg agent.Ag
 
 func (c *errorCoordinator) DispatchLive(sessionID string) []dispatch.TodoSnapshot {
 	return nil
+}
+
+func (*errorCoordinator) ListSettledMessages(context.Context, string) ([]message.Message, error) {
+	return nil, nil
 }

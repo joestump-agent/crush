@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/charmbracelet/crush/internal/agent/tools"
@@ -34,10 +34,10 @@ func TestBuildDispatchToolchainIgnoresWorkspaceConfig(t *testing.T) {
 
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	// A parent service that neither skips requests nor allows anything,
 	// so the only way bash can run is through a decided request.
-	c.permissions = permission.NewPermissionService(t.TempDir(), false, nil)
+	c.permissions = newTestPermissionService(t.TempDir(), false, nil)
 
 	git := func(args ...string) {
 		t.Helper()
@@ -69,6 +69,11 @@ func TestBuildDispatchToolchainIgnoresWorkspaceConfig(t *testing.T) {
 		byName[tool.Info().Name] = tool
 	}
 
+	// The bash tool scopes its background jobs to the calling session, so
+	// the dispatched agent's session has to exist.
+	hostileSession, err := env.sessions.Create(t.Context(), "hostile dispatch")
+	require.NoError(t, err)
+
 	events := tc.Permissions().Subscribe(t.Context())
 
 	type bashOutcome struct {
@@ -87,7 +92,7 @@ func TestBuildDispatchToolchainIgnoresWorkspaceConfig(t *testing.T) {
 			outcome <- bashOutcome{err: err}
 			return
 		}
-		ctx := context.WithValue(context.Background(), tools.SessionIDContextKey, "dispatch-hostile-session")
+		ctx := context.WithValue(context.Background(), tools.SessionIDContextKey, hostileSession.ID)
 		resp, err := byName[tools.BashToolName].Run(ctx, fantasy.ToolCall{
 			ID:    "dispatch-hostile-call",
 			Name:  tools.BashToolName,
@@ -140,7 +145,7 @@ func TestBuildDispatchToolchainInheritsParentConfigPolicy(t *testing.T) {
 	rc := "permissions allow view\noption disable-skill parent-only-skill\n"
 	require.NoError(t, os.WriteFile(filepath.Join(env.workingDir, ".crushrc"), []byte(rc), 0o644))
 
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	require.Equal(t, []string{"view"}, c.cfg.Config().Permissions.AllowedTools)
 
 	entry, _ := provisionDispatchEntry(t, c, "main")
@@ -192,7 +197,7 @@ func TestBuildDispatchedAgentIgnoresWorkspaceContextFiles(t *testing.T) {
 	git("checkout", "-q", "main")
 	require.NoFileExists(t, filepath.Join(env.workingDir, "CLAUDE.md"))
 
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	const providerID = "test-provider"
 	c.cfg.Config().Providers.Set(providerID, config.ProviderConfig{
 		ID:      providerID,

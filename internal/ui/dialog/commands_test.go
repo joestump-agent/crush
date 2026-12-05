@@ -1,6 +1,7 @@
 package dialog
 
 import (
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -11,6 +12,8 @@ import (
 	"github.com/charmbracelet/crush/internal/workspace"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/sahilm/fuzzy"
+
+	"github.com/charmbracelet/crush/internal/commands"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,12 +29,19 @@ func (w *testCommandsWorkspace) Config() *config.Config {
 func newTestCommands(t *testing.T) *Commands {
 	t.Helper()
 	s := styles.CharmtonePantera()
-	cfg := &config.Config{}
+	cfg := &config.Config{Options: &config.Options{}}
 	com := &common.Common{
 		Workspace: &testCommandsWorkspace{cfg: cfg},
 		Styles:    &s,
 	}
-	c, err := NewCommands(com, "", false, false, false, false, nil, nil)
+	c, err := NewCommands(com, "", false, false, false, false, false, nil, nil)
+	require.NoError(t, err)
+	return c
+}
+
+func newPickerTestCommands(t *testing.T) *Commands {
+	t.Helper()
+	c, err := NewCommands(newPickerTestCommon(), "", false, false, false, false, false, nil, nil)
 	require.NoError(t, err)
 	return c
 }
@@ -379,4 +389,45 @@ func TestCommandsDialogSlashFiltersOnceFilterIsNonEmpty(t *testing.T) {
 
 	_, closed := action.(ActionClose)
 	require.False(t, closed, "'/' after a filter character must not close the dialog")
+}
+
+// TestCommandsResizeKeepsFilter verifies resizing the terminal does not
+// clear what the user typed into the command filter.
+func TestCommandsResizeKeepsFilter(t *testing.T) {
+	t.Parallel()
+	c := newPickerTestCommands(t)
+	drawFits(t, c, 100, 30)
+	for _, r := range "sess" {
+		c.HandleMsg(keyMsg(r))
+	}
+	filtered := len(c.list.FilteredItems())
+	text := strings.Join(drawFits(t, c, 90, 30), "\n")
+	require.Equal(t, "sess", c.input.Value())
+	require.Contains(t, text, "> sess")
+	require.Len(t, c.list.FilteredItems(), filtered)
+}
+
+// TestCommandsShowsScrollbar verifies the command list shows a scrollbar
+// when it overflows, like the other pickers.
+func TestCommandsShowsScrollbar(t *testing.T) {
+	t.Parallel()
+	c := newPickerTestCommands(t)
+	text := strings.Join(drawFits(t, c, 100, 12), "\n")
+	require.Contains(t, text, "┃")
+}
+
+// TestCommandsHelpHidesTabWithoutLists verifies tab is only advertised
+// when there are other command lists to switch to, after enter and esc.
+func TestCommandsHelpHidesTabWithoutLists(t *testing.T) {
+	t.Parallel()
+	c := newPickerTestCommands(t)
+	text := strings.Join(drawFits(t, c, 100, 30), "\n")
+	require.NotContains(t, text, "tab")
+	require.Contains(t, text, "esc")
+
+	c, err := NewCommands(newPickerTestCommon(), "", false, false, false, false, false,
+		[]commands.CustomCommand{{ID: "user:hi", Name: "hi"}}, nil)
+	require.NoError(t, err)
+	help := c.ShortHelp()
+	require.Equal(t, "tab", help[len(help)-1].Help().Key)
 }

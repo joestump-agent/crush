@@ -200,7 +200,8 @@ func TestFormatCronTasksListCollapsedAlignsScheduleColumn(t *testing.T) {
 	lines := strings.Split(out, "\n")
 	require.Len(t, lines, 2)
 
-	require.Equal(t,
+	require.Equal(
+		t,
 		strings.Index(lines[0], "next "),
 		strings.Index(lines[1], "next "),
 		"the next-run column lines up across rows",

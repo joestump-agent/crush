@@ -1202,7 +1202,8 @@ func (a *AssistantMessageItem) renderA2UIAlert(width int) string {
 	tag := a.sty.Messages.ErrorTag.Render("A2UI")
 	title := a.sty.Messages.ErrorTitle.Render("couldn't render a UI block in this message")
 	reason := a.sty.Messages.ErrorDetails.Width(inner).Render(
-		"The A2UI content was malformed or used unsupported components.")
+		"The A2UI content was malformed or used unsupported components.",
+	)
 	return tag + " " + title + "\n\n" + reason
 }
 
@@ -1213,5 +1214,6 @@ func (a *AssistantMessageItem) renderA2UIAlert(width int) string {
 func (a *AssistantMessageItem) renderA2UIProtocolNotice(width int) string {
 	inner := max(width-2, 1)
 	return a.sty.Messages.ErrorDetails.Width(inner).Render(
-		"This message includes A2UI protocol data with nothing to display.")
+		"This message includes A2UI protocol data with nothing to display.",
+	)
 }

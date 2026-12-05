@@ -145,7 +145,8 @@ func (c ProxyClient) proxiedCard(raw any, endpoint string) (*a2aspec.AgentCard, 
 // transport over the server's HTTP client and the traceparent
 // interceptor, with no auth interceptor — the server authenticates.
 func (c ProxyClient) newClient(ctx context.Context, card *a2aspec.AgentCard) (*a2aclient.Client, error) {
-	client, err := a2aclient.NewFromCard(ctx, card,
+	client, err := a2aclient.NewFromCard(
+		ctx, card,
 		a2aclient.WithJSONRPCTransport(c.HTTP),
 		a2aclient.WithCallInterceptors(&traceparentInterceptor{}),
 	)

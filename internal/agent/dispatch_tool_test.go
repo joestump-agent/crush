@@ -14,11 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/dispatch"
 	"github.com/charmbracelet/crush/internal/scheduler"
 	"github.com/charmbracelet/crush/internal/session"
@@ -70,12 +71,10 @@ func (f *dispatchTestAgent) lenCalls() int {
 
 func (f *dispatchTestAgent) Model() Model { return f.model }
 
-func (f *dispatchTestAgent) WaitReady() error { return nil }
-
 // IsSessionBusy always reports idle: the delivery flush (#388) consults
 // it before touching pending results, and these fakes never park a
 // session mid-turn.
-func (f *dispatchTestAgent) IsSessionBusy(string) bool { return false }
+func (f *dispatchTestAgent) HasPendingWork(string) bool { return false }
 
 func dispatchTestModel() Model {
 	return Model{
@@ -90,8 +89,8 @@ func intPtr(v int) *int { return &v }
 // held, so tests can wait for a finished dispatch to actually give its
 // slot back instead of only seeing its registry status flip.
 func (c *coordinator) heldDispatchSlots() int {
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	c.liveDispatchMu.Lock()
+	defer c.liveDispatchMu.Unlock()
 	return c.dispatchSlots
 }
 
@@ -125,10 +124,10 @@ func newDispatchToolEnv(t *testing.T, agent *dispatchTestAgent) (*coordinator, f
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
 
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	reapDispatchRuns(t, c)
-	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error) {
-		return &dispatchedAgent{
+	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
+		return &dispatchAgent{
 			agent:       agent,
 			model:       agent.model,
 			providerCfg: config.ProviderConfig{ID: "test-provider"},
@@ -195,7 +194,7 @@ func TestBuildToolsGatesDispatchOnInteractive(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := newDispatchTestCoordinator(t, testEnv(t))
+			c := newDispatchCoordinator(t, testEnv(t))
 			c.interactive = tt.interactive
 
 			const providerID = "test-provider"
@@ -230,7 +229,7 @@ func TestBuildToolsGatesDispatchOnInteractive(t *testing.T) {
 // listed in disabled_tools, like any other tool; the rest of the
 // dispatch palette is intact (#368).
 func TestBuildToolsHonorsDisabledToolsForApplyAndDismiss(t *testing.T) {
-	c := newDispatchTestCoordinator(t, testEnv(t))
+	c := newDispatchCoordinator(t, testEnv(t))
 	c.interactive = true
 	c.cfg.Config().Options.DisabledTools = []string{ApplyDispatchToolName, DismissDispatchToolName}
 	c.cfg.Config().SetupAgents()
@@ -302,9 +301,9 @@ func TestDispatchWorktreesLiveUnderDataDirectory(t *testing.T) {
 			require.NoError(t, os.MkdirAll(sub, 0o755))
 			env.workingDir = sub
 
-			c := newDispatchTestCoordinatorAt(t, env, sub, tc.dataDir(t))
-			c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error) {
-				return &dispatchedAgent{
+			c := newDispatchCoordinatorAt(t, env, sub, tc.dataDir(t))
+			c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
+				return &dispatchAgent{
 					agent:       agent,
 					model:       agent.model,
 					providerCfg: config.ProviderConfig{ID: "test-provider"},
@@ -381,7 +380,7 @@ func TestDispatchAgentToolRequiresCallContext(t *testing.T) {
 // instead of re-probing.
 func TestDispatchAgentToolNotAGitRepo(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	tool := c.dispatchTool()
 
 	resp := runDispatchToolCall(t, tool, DispatchAgentParams{Prompt: "do work"})
@@ -484,8 +483,8 @@ func TestDispatchAgentToolReturnsRunningHandleAndRunsInBackground(t *testing.T) 
 func TestDispatchAgentToolCleansUpFailedSetup(t *testing.T) {
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
-	c := newDispatchTestCoordinator(t, env)
-	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error) {
+	c := newDispatchCoordinator(t, env)
+	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
 		return nil, errors.New("boom")
 	}
 	tool := c.dispatchTool()
@@ -577,20 +576,24 @@ func branchExists(t *testing.T, dir, branch string) bool {
 // kills it before the terminal result is assembled, so the salvage diff
 // cannot race a job still writing the workspace.
 func TestRunDispatchKillsBackgroundJobsOnCompletion(t *testing.T) {
-	var env fakeEnv
 	jobID := ""
+	// The toolchain owns the run's jobs; it is built below, after the
+	// agent, and the closure reads it when the run starts.
+	var toolchain *DispatchToolchain
+	startJob := func(call SessionAgentCall) {
+		bgShell, err := shell.GetBackgroundShellManager().Start(context.Background(), shell.JobScope{Owner: toolchain, Session: call.SessionID}, nil, "sleep 30", "dispatch job", 10)
+		require.NoError(t, err)
+		jobID = bgShell.ID
+	}
 	agent := &dispatchTestAgent{
 		model:  dispatchTestModel(),
 		result: &fantasy.AgentResult{Response: fantasy.Response{Content: fantasy.ResponseContent{fantasy.TextContent{Text: "done"}}}},
-		onRun: func(call SessionAgentCall) {
-			bgShell, err := shell.GetBackgroundShellManager().Start(context.Background(), call.SessionID, env.workingDir, nil, "sleep 30", "dispatch job")
-			require.NoError(t, err)
-			jobID = bgShell.ID
-		},
+		onRun:  startJob,
 	}
-	c, env := newDispatchToolEnv(t, agent)
+	c, _ := newDispatchToolEnv(t, agent)
 	entry, provider := provisionDispatchEntry(t, c, "")
-	toolchain, err := c.BuildDispatchToolchain(t.Context(), DispatchToolchainOptions{WorkingDir: entry.Path})
+	var err error
+	toolchain, err = c.BuildDispatchToolchain(t.Context(), DispatchToolchainOptions{WorkingDir: entry.Path})
 	require.NoError(t, err)
 
 	run := dispatchRun{
@@ -622,22 +625,23 @@ func TestRunDispatchKillsBackgroundJobsOnCompletion(t *testing.T) {
 // killed, its Run returns context.Canceled, and the job started under the
 // dispatch session is gone when runDispatch returns (#385).
 func TestRunDispatchKillsBackgroundJobsOnKill(t *testing.T) {
-	var env fakeEnv
 	jobID := ""
 	kill := &dispatchKill{}
+	var toolchain *DispatchToolchain
 	agent := &dispatchTestAgent{
 		model: dispatchTestModel(),
 		err:   context.Canceled,
 		onRun: func(call SessionAgentCall) {
 			kill.kill("test kill")
-			bgShell, err := shell.GetBackgroundShellManager().Start(context.Background(), call.SessionID, env.workingDir, nil, "sleep 30", "dispatch job")
+			bgShell, err := shell.GetBackgroundShellManager().Start(context.Background(), shell.JobScope{Owner: toolchain, Session: call.SessionID}, nil, "sleep 30", "dispatch job", 10)
 			require.NoError(t, err)
 			jobID = bgShell.ID
 		},
 	}
-	c, env := newDispatchToolEnv(t, agent)
+	c, _ := newDispatchToolEnv(t, agent)
 	entry, provider := provisionDispatchEntry(t, c, "")
-	toolchain, err := c.BuildDispatchToolchain(t.Context(), DispatchToolchainOptions{WorkingDir: entry.Path})
+	var err error
+	toolchain, err = c.BuildDispatchToolchain(t.Context(), DispatchToolchainOptions{WorkingDir: entry.Path})
 	require.NoError(t, err)
 
 	run := dispatchRun{
@@ -778,7 +782,7 @@ func TestBuildDispatchedAgent(t *testing.T) {
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
 
-	cfg, err := config.Init(env.workingDir, "", false)
+	cfg, err := config.Init(t.Context(), env.workingDir, "", false)
 	require.NoError(t, err)
 	const (
 		largeProviderID = "test-openai-compat"
@@ -848,7 +852,6 @@ func TestBuildDispatchedAgent(t *testing.T) {
 				ModelType: tt.modelType,
 			})
 			require.NoError(t, err)
-			require.NoError(t, dispatched.agent.WaitReady())
 
 			// The agent runs on its large slot: the chosen model is
 			// whatever the dispatch asked for, defaulting to small.
@@ -955,7 +958,8 @@ func (f *fakeMainAgent) Run(_ context.Context, call SessionAgentCall) (*fantasy.
 	}, nil
 }
 
-func (f *fakeMainAgent) IsSessionBusy(sessionID string) bool { return f.busy.Load() }
+func (f *fakeMainAgent) HasPendingWork(sessionID string) bool { return f.busy.Load() }
+func (f *fakeMainAgent) HasActiveTurn(string) bool            { return false }
 
 func (f *fakeMainAgent) Cancel(sessionID string) { f.cancels.Add(1) }
 
@@ -983,7 +987,6 @@ func (f *fakeMainAgent) runsSnapshot() []SessionAgentCall {
 }
 
 func (f *fakeMainAgent) Model() Model                   { return f.model }
-func (f *fakeMainAgent) WaitReady() error               { return nil }
 func (f *fakeMainAgent) SetModels(_, _ Model)           {}
 func (f *fakeMainAgent) SetTools(_ []fantasy.AgentTool) {}
 
@@ -1045,7 +1048,7 @@ func newDeliveryEnv(t *testing.T) (*coordinator, *fakeMainAgent, string) {
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
 
-	cfg, err := config.Init(env.workingDir, "", false)
+	cfg, err := config.Init(t.Context(), env.workingDir, "", false)
 	require.NoError(t, err)
 	const providerID = "test-openai-compat"
 	cfg.Config().Providers.Set(providerID, config.ProviderConfig{
@@ -1081,6 +1084,9 @@ func newDeliveryEnv(t *testing.T) (*coordinator, *fakeMainAgent, string) {
 		agents:        map[string]SessionAgent{config.AgentCoder: main},
 		mainAgent:     main,
 		mainAgentName: config.AgentCoder,
+		// Upstream's detached-subagent bookkeeping, which Cancel reads; a
+		// coordinator built by hand starts empty.
+		dispatched: csync.NewMap[string, *dispatchedAgent](),
 	}
 	// A delivery turn stays a detached run: join it before the env's
 	// cleanup closes the database and deletes the directory (#422).
@@ -1135,9 +1141,9 @@ func TestDeliverDispatchResultDroppedForMissingParent(t *testing.T) {
 	})
 	// The result stays pended only while the parent might come back; a
 	// missing parent must not retry forever.
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	pended := c.pendingResults["no-such-parent-session"]
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	require.Empty(t, pended)
 }
 
@@ -1276,7 +1282,7 @@ func TestDeliverDispatchResultBatchesWhileBusy(t *testing.T) {
 // turn nor drops it under a pending cancel.
 func TestQueueKeepsSystemDeliveriesAcrossClearAndCancel(t *testing.T) {
 	env := testEnv(t)
-	sa := newInjectionSessionAgent(env, &twoStepEchoModel{}, nil)
+	sa := newInjectionSessionAgent(t, env, &twoStepEchoModel{}, nil)
 
 	sess, err := env.sessions.Create(t.Context(), "session")
 	require.NoError(t, err)
@@ -1416,7 +1422,8 @@ func TestDispatchAgentToolRefusedWhenAllWriteToolsDenied(t *testing.T) {
 	// Nothing was provisioned: no crush-dispatch-* branches, no
 	// worktree directories, no registry entries — and the fake agent
 	// never ran.
-	branches, err := exec.CommandContext(t.Context(), "git", "-C", env.workingDir,
+	branches, err := exec.CommandContext(
+		t.Context(), "git", "-C", env.workingDir,
 		"for-each-ref", "--format=%(refname:short)", "refs/heads/crush-dispatch-*",
 	).Output()
 	require.NoError(t, err)
@@ -1456,7 +1463,8 @@ func runDispatchToolCallAs(t *testing.T, tool fantasy.AgentTool, params any, cal
 // dispatchBranchCount counts the dispatch branches the repository holds.
 func dispatchBranchCount(t *testing.T, workingDir string) int {
 	t.Helper()
-	out, err := exec.CommandContext(t.Context(), "git", "-C", workingDir,
+	out, err := exec.CommandContext(
+		t.Context(), "git", "-C", workingDir,
 		"for-each-ref", "--format=%(refname:short)", "refs/heads/"+dispatch.BranchPrefix+"*",
 	).Output()
 	require.NoError(t, err)
@@ -1640,7 +1648,7 @@ func TestDispatchEnforcementFromConfig(t *testing.T) {
 		"agents": {"worker": {"kill": {"after_ignored_nudges": 3}}}
 	}`), 0o644))
 
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	settings := c.dispatchEnforcement(c.cfg.Config().Agents[config.AgentWorker])
 	require.Equal(t, 3, settings.KillAfterNudges,
@@ -1722,9 +1730,9 @@ func TestDispatchAgentParamSelectsDefinition(t *testing.T) {
 	c, _ := newDispatchToolEnv(t, agent)
 
 	var built []dispatchAgentOptions
-	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchedAgent, error) {
+	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchAgent, error) {
 		built = append(built, opts)
-		return &dispatchedAgent{agent: agent, model: agent.model, providerCfg: config.ProviderConfig{ID: "test-provider"}}, nil
+		return &dispatchAgent{agent: agent, model: agent.model, providerCfg: config.ProviderConfig{ID: "test-provider"}}, nil
 	}
 
 	var defs map[string]config.AgentDefinition
@@ -1761,9 +1769,9 @@ func TestDispatchAgentParamRefusals(t *testing.T) {
 	c, _ := newDispatchToolEnv(t, agent)
 
 	var built []dispatchAgentOptions
-	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchedAgent, error) {
+	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchAgent, error) {
 		built = append(built, opts)
-		return &dispatchedAgent{agent: agent, model: agent.model, providerCfg: config.ProviderConfig{ID: "test-provider"}}, nil
+		return &dispatchAgent{agent: agent, model: agent.model, providerCfg: config.ProviderConfig{ID: "test-provider"}}, nil
 	}
 
 	var defs map[string]config.AgentDefinition
@@ -1804,9 +1812,9 @@ func TestDispatchAgentParamModelOnPinnedDefinition(t *testing.T) {
 	c, _ := newDispatchToolEnv(t, agent)
 
 	var built []dispatchAgentOptions
-	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchedAgent, error) {
+	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchAgent, error) {
 		built = append(built, opts)
-		return &dispatchedAgent{agent: agent, model: agent.model, providerCfg: config.ProviderConfig{ID: "test-provider"}}, nil
+		return &dispatchAgent{agent: agent, model: agent.model, providerCfg: config.ProviderConfig{ID: "test-provider"}}, nil
 	}
 
 	var defs map[string]config.AgentDefinition
@@ -1837,9 +1845,9 @@ func TestDispatchAgentParamSlotOverride(t *testing.T) {
 	c, _ := newDispatchToolEnv(t, agent)
 
 	var built []dispatchAgentOptions
-	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchedAgent, error) {
+	c.dispatchAgentBuilder = func(_ context.Context, opts dispatchAgentOptions) (*dispatchAgent, error) {
 		built = append(built, opts)
-		return &dispatchedAgent{agent: agent, model: agent.model, providerCfg: config.ProviderConfig{ID: "test-provider"}}, nil
+		return &dispatchAgent{agent: agent, model: agent.model, providerCfg: config.ProviderConfig{ID: "test-provider"}}, nil
 	}
 
 	var defs map[string]config.AgentDefinition

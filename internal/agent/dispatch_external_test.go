@@ -153,7 +153,7 @@ func newExternalDispatchEnv(t *testing.T, defs string, ext *fakeExternalAgent) (
 func newExternalDispatchEnvUnchecked(t *testing.T, defs string, ext *fakeExternalAgent) (*coordinator, *fakeExternalHost, fakeEnv) {
 	t.Helper()
 	c, env := newDispatchToolEnv(t, &dispatchTestAgent{model: dispatchTestModel()})
-	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error) {
+	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
 		t.Error("an external dispatch must never build a local agent")
 		return nil, errors.New("unexpected build")
 	}
@@ -195,8 +195,8 @@ func pendingDelivery(t *testing.T, c *coordinator, parentSessionID string) strin
 	t.Helper()
 	var msg string
 	require.Eventually(t, func() bool {
-		c.dispatchMu.Lock()
-		defer c.dispatchMu.Unlock()
+		c.liveDispatchMu.Lock()
+		defer c.liveDispatchMu.Unlock()
 		pending := c.pendingResults[parentSessionID]
 		if len(pending) == 0 {
 			return false
@@ -269,9 +269,9 @@ func TestExternalDispatchCompletesWithoutWorkspace(t *testing.T) {
 
 	// No worktree, no branch, no git provider: the none workspace.
 	require.Zero(t, dispatchBranchCount(t, env.workingDir))
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	provider := c.dispatchProvider
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	require.Nil(t, provider, "an external dispatch never provisions a worktree")
 	_, err := os.Stat(mustWorktreesDir(t, c))
 	require.True(t, os.IsNotExist(err), "no worktrees directory is created")

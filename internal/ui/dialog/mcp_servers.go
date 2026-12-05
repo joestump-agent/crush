@@ -94,7 +94,7 @@ func (m *MCPServerItem) Render(width int) string {
 		m.info.Counts.Prompts,
 		m.info.Counts.Resources)
 
-	return renderItem(itemStyles, m.info.Name, info, m.focused, width, m.cache, &m.m)
+	return renderCachedItem(itemStyles, m.info.Name, info, m.focused, width, m.cache, &m.m)
 }
 
 // MCPServers is a dialog that lists MCP servers and provides per-server actions.

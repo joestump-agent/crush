@@ -3,7 +3,6 @@ package model
 import (
 	"testing"
 
-	"charm.land/bubbles/v2/spinner"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/skills"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
@@ -161,7 +160,6 @@ func TestRefreshStylesRepushesHighlighterStyles(t *testing.T) {
 
 	m := newSkillCompletionUI()
 	m.header = newHeader(m.com)
-	m.todoSpinner = spinner.New()
 	// refreshStyles pushes into every subcomponent, so they all have to be
 	// real for it to run at all.
 	sty := m.com.Styles

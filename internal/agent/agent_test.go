@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -11,12 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy"
 	"charm.land/x/vcr"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/config"
-	"github.com/charmbracelet/crush/internal/gittest"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/stretchr/testify/assert"
@@ -27,58 +27,7 @@ import (
 
 func TestMain(m *testing.M) {
 	slog.SetLogLoggerLevel(slog.LevelError)
-	gitRestore, err := gittest.Setup()
-	if err != nil {
-		panic(fmt.Sprintf("hermetic git env: %v", err))
-	}
-	cleanup := isolateGlobalConfig()
-	code := m.Run()
-	cleanup()
-	gitRestore()
-	os.Exit(code)
-}
-
-// isolateGlobalConfig points every global Crush lookup at a throwaway
-// directory tree for the lifetime of the test binary, and returns the
-// func that tears it down.
-//
-// config.Init always merges the user-level config locations on top of
-// the working dir, so without this the package loads the developer's
-// real ~/.config/crush/crush.json: their providers, LSPs, global
-// CRUSH.md context, skills, and — most visibly — their MCP servers,
-// which mcp.Initialize then actually connects to. Those servers'
-// tools land in every buildTools result, because an agent with a nil
-// AllowedMCP means "no MCP restrictions" and so bypasses the
-// AllowedTools filter entirely. A test asserting an exact tool list
-// then fails on a developer machine and passes in CI, which is how
-// a similar un-isolated test came to report 129 tools where it expects 1.
-//
-// This has to happen once, before m.Run: the tests in this package run
-// under t.Parallel(), which forbids t.Setenv.
-func isolateGlobalConfig() func() {
-	root, err := os.MkdirTemp("", "crush-agent-test-*")
-	if err != nil {
-		panic(fmt.Sprintf("isolate global config: %v", err))
-	}
-	// CRUSH_SKILLS_DIR replaces the whole default skills search path,
-	// which otherwise reaches into ~/.claude/skills and friends.
-	// XDG_CONFIG_HOME covers the home.Config() lookups that have no
-	// dedicated override (crush/ignore, git/ignore, commands).
-	for envVar, dir := range map[string]string{
-		"CRUSH_GLOBAL_CONFIG": filepath.Join(root, "config", "crush"),
-		"CRUSH_GLOBAL_DATA":   filepath.Join(root, "data", "crush"),
-		"CRUSH_CACHE_DIR":     filepath.Join(root, "cache"),
-		"CRUSH_SKILLS_DIR":    filepath.Join(root, "skills"),
-		"XDG_CONFIG_HOME":     filepath.Join(root, "config"),
-	} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			panic(fmt.Sprintf("isolate global config: %v", err))
-		}
-		if err := os.Setenv(envVar, dir); err != nil {
-			panic(fmt.Sprintf("isolate global config: %v", err))
-		}
-	}
-	return func() { os.RemoveAll(root) }
+	os.Exit(runIsolated(m))
 }
 
 var modelPairs = []modelPair{
@@ -96,10 +45,7 @@ func getModels(t *testing.T, r *vcr.Recorder, pair modelPair) (fantasy.LanguageM
 func setupAgent(t *testing.T, pair modelPair) (SessionAgent, fakeEnv) {
 	r := vcr.NewRecorder(t)
 	large, small := getModels(t, r, pair)
-	// The cassettes under testdata/TestCoderAgent/** record the fixed
-	// working directory in the request body, so only this call site
-	// keeps it (#422).
-	env := testEnvFixedDir(t)
+	env := testEnv(t)
 
 	createSimpleGoProject(t, env.workingDir)
 	agent, err := coderAgent(r, env, large, small)
@@ -746,7 +692,7 @@ func TestPreparePrompt_FiltersImageAttachments(t *testing.T) {
 
 	// When supportsImages is false, image attachments should be stripped
 	// from history AND from the files list.
-	history, files := agent.preparePrompt(msgs, false, imageAtt)
+	history, files := agent.preparePrompt(msgs, false, false, imageAtt)
 	// First message is the system reminder, second is the user message.
 	require.Len(t, history, 2)
 	require.Len(t, history[1].Content, 1)
@@ -758,7 +704,7 @@ func TestPreparePrompt_FiltersImageAttachments(t *testing.T) {
 
 	// When supportsImages is true, image attachments should remain in
 	// history and be included in the files list.
-	history, files = agent.preparePrompt(msgs, true, imageAtt)
+	history, files = agent.preparePrompt(msgs, true, false, imageAtt)
 	require.Len(t, history, 2)
 	require.Len(t, history[1].Content, 2)
 	text, ok = fantasy.AsMessagePart[fantasy.TextPart](history[1].Content[0])
@@ -769,6 +715,39 @@ func TestPreparePrompt_FiltersImageAttachments(t *testing.T) {
 	require.Equal(t, "image.png", file.Filename)
 	require.Len(t, files, 1, "new-turn image attachment should be included when model supports images")
 	require.Equal(t, "screenshot.png", files[0].Filename)
+}
+
+func TestPreparePrompt_FiltersAudioAttachments(t *testing.T) {
+	env := testEnv(t)
+	sa := testSessionAgent(env, nil, nil, "test prompt")
+	agent := sa.(*sessionAgent)
+
+	ctx := t.Context()
+	sess, err := env.sessions.Create(ctx, "test")
+	require.NoError(t, err)
+
+	msgs, err := env.messages.List(ctx, sess.ID)
+	require.NoError(t, err)
+
+	audioAtt := message.Attachment{
+		FileName: "voice-note.mp3",
+		MimeType: "audio/mpeg",
+		Content:  []byte("fake-audio"),
+	}
+
+	// When supportsAudio is false, audio attachments should be dropped from
+	// the files list.
+	_, files := agent.preparePrompt(msgs, false, false, audioAtt)
+	require.Empty(t, files, "audio files should be excluded when model does not support audio")
+
+	// Vision support alone must not forward audio attachments.
+	_, files = agent.preparePrompt(msgs, true, false, audioAtt)
+	require.Empty(t, files, "audio files should be excluded when model only supports images")
+
+	// When supportsAudio is true, audio attachments are included.
+	_, files = agent.preparePrompt(msgs, false, true, audioAtt)
+	require.Len(t, files, 1, "audio attachment should be included when model supports audio")
+	require.Equal(t, "voice-note.mp3", files[0].Filename)
 }
 
 func TestCreateUserMessage_RetainsAllAttachments(t *testing.T) {
@@ -790,7 +769,7 @@ func TestCreateUserMessage_RetainsAllAttachments(t *testing.T) {
 		},
 	}
 
-	msg, err := agent.createUserMessage(ctx, call)
+	msg, err := agent.createUserMessage(ctx, call, "")
 	require.NoError(t, err)
 
 	// All attachments should be present as BinaryContent parts.
@@ -855,7 +834,7 @@ func TestPreparePrompt_OrphanedToolUse(t *testing.T) {
 	msgs, err := env.messages.List(ctx, sess.ID)
 	require.NoError(t, err)
 
-	history, _ := agent.preparePrompt(msgs, true)
+	history, _ := agent.preparePrompt(msgs, true, false)
 
 	// The history must contain a synthetic tool result for the orphaned call.
 	found := false
@@ -929,7 +908,7 @@ func TestPreparePrompt_OrphanedToolUseMixed(t *testing.T) {
 	msgs, err := env.messages.List(ctx, sess.ID)
 	require.NoError(t, err)
 
-	history, _ := agent.preparePrompt(msgs, true)
+	history, _ := agent.preparePrompt(msgs, true, false)
 
 	// Should have a synthetic result only for the orphaned call.
 	var syntheticCount int
@@ -1062,7 +1041,7 @@ func TestPreparePrompt_NonAdjacentToolResults(t *testing.T) {
 
 	require.Equal(t, message.User, msgs[2].Role, "interleaved user should be between assistant and results in DB order")
 
-	history, _ := agent.preparePrompt(msgs, false)
+	history, _ := agent.preparePrompt(msgs, false, false)
 
 	requireToolCallAdjacency(t, history)
 
@@ -1112,7 +1091,7 @@ func TestPreparePrompt_ResultBeforeAssistant(t *testing.T) {
 	msgs, err := env.messages.List(ctx, sess.ID)
 	require.NoError(t, err)
 
-	history, _ := agent.preparePrompt(msgs, false)
+	history, _ := agent.preparePrompt(msgs, false, false)
 
 	requireToolCallAdjacency(t, history)
 
@@ -1128,6 +1107,60 @@ func TestPreparePrompt_ResultBeforeAssistant(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, resultCount, "result must be emitted exactly once")
+}
+
+// A transcript can hold two results for one call, and providers accept one.
+// The usual cause is an "interrupted" error settled while the call still ran,
+// then its real result. Another process sharing the database can store them
+// the other way round, so a stored error never shadows a later result.
+func TestPreparePrompt_DuplicateResultsKeepTheRealOne(t *testing.T) {
+	t.Parallel()
+	stale := message.ToolResult{ToolCallID: "call_X", Name: "bash", Content: interruptedToolCallResult, IsError: true}
+	output := message.ToolResult{ToolCallID: "call_X", Name: "bash", Content: "real output"}
+	failure := message.ToolResult{ToolCallID: "call_X", Name: "bash", Content: "exit status 1", IsError: true}
+	for name, tc := range map[string]struct {
+		stored []message.ToolResult
+		want   fantasy.ToolResultOutputContent
+	}{
+		"stale then output":  {[]message.ToolResult{stale, output}, fantasy.ToolResultOutputContentText{Text: "real output"}},
+		"output then stale":  {[]message.ToolResult{output, stale}, fantasy.ToolResultOutputContentText{Text: "real output"}},
+		"stale then failure": {[]message.ToolResult{stale, failure}, fantasy.ToolResultOutputContentError{Error: errors.New("exit status 1")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			env := testEnv(t)
+			agent := testSessionAgent(env, nil, nil, "test prompt").(*sessionAgent)
+			ctx := t.Context()
+			sess, err := env.sessions.Create(ctx, "test")
+			require.NoError(t, err)
+
+			_, err = env.messages.Create(ctx, sess.ID, message.CreateMessageParams{
+				Role:  message.Assistant,
+				Parts: []message.ContentPart{message.ToolCall{ID: "call_X", Name: "bash", Input: `{}`, Finished: true}},
+			})
+			require.NoError(t, err)
+			for _, tr := range tc.stored {
+				_, err = env.messages.Create(ctx, sess.ID, message.CreateMessageParams{Role: message.Tool, Parts: []message.ContentPart{tr}})
+				require.NoError(t, err)
+			}
+
+			msgs, err := env.messages.List(ctx, sess.ID)
+			require.NoError(t, err)
+			history, _ := agent.preparePrompt(msgs, false, false)
+			requireToolCallAdjacency(t, history)
+
+			var sent []fantasy.ToolResultPart
+			for _, msg := range history {
+				for _, part := range msg.Content {
+					if tr, ok := fantasy.AsMessagePart[fantasy.ToolResultPart](part); ok {
+						sent = append(sent, tr)
+					}
+				}
+			}
+			require.Len(t, sent, 1, "each call must get exactly one result")
+			require.Equal(t, tc.want, sent[0].Output)
+		})
+	}
 }
 
 func TestPreparePrompt_BundledResultsAcrossAssistants(t *testing.T) {
@@ -1179,7 +1212,7 @@ func TestPreparePrompt_BundledResultsAcrossAssistants(t *testing.T) {
 	msgs, err := env.messages.List(ctx, sess.ID)
 	require.NoError(t, err)
 
-	history, _ := agent.preparePrompt(msgs, false)
+	history, _ := agent.preparePrompt(msgs, false, false)
 
 	requireToolCallAdjacency(t, history)
 
@@ -1229,7 +1262,7 @@ func TestPreparePrompt_DropsOrphanedToolResults(t *testing.T) {
 	msgs, err := env.messages.List(ctx, sess.ID)
 	require.NoError(t, err)
 
-	history, _ := agent.preparePrompt(msgs, false)
+	history, _ := agent.preparePrompt(msgs, false, false)
 
 	for _, msg := range history {
 		require.NotEqual(t, fantasy.MessageRoleTool, msg.Role, "orphaned tool results must be dropped")
@@ -1263,7 +1296,7 @@ func TestWorkaroundProviderMediaLimitations_TextOnlyModel(t *testing.T) {
 	largeModel := Model{
 		ModelCfg: config.SelectedModel{Provider: "openai"},
 		CatwalkCfg: catwalk.Model{
-			SupportsImages: false,
+			Capabilities: catwalk.Capabilities{Vision: false},
 		},
 	}
 
@@ -1307,7 +1340,7 @@ func TestWorkaroundProviderMediaLimitations_VisionModel(t *testing.T) {
 	largeModel := Model{
 		ModelCfg: config.SelectedModel{Provider: "openai"},
 		CatwalkCfg: catwalk.Model{
-			SupportsImages: true,
+			Capabilities: catwalk.Capabilities{Vision: true},
 		},
 	}
 
@@ -1356,11 +1389,11 @@ func TestWorkaroundProviderMediaLimitations_AnthropicProvider(t *testing.T) {
 	}
 
 	// Anthropic provider — should return messages unchanged regardless of
-	// SupportsImages, since Anthropic handles media in tool results natively.
+	// Capabilities.Vision, since Anthropic handles media in tool results natively.
 	largeModel := Model{
 		ModelCfg: config.SelectedModel{Provider: string(catwalk.InferenceProviderAnthropic)},
 		CatwalkCfg: catwalk.Model{
-			SupportsImages: true,
+			Capabilities: catwalk.Capabilities{Vision: true},
 		},
 	}
 
@@ -1405,4 +1438,24 @@ func TestProviderRetryLogFields(t *testing.T) {
 			"status_code", 503,
 		}, fields)
 	})
+}
+
+func TestMarkLastToolForCacheLeavesSharedToolsUntouched(t *testing.T) {
+	t.Parallel()
+
+	first, second := &sleepTool{}, &sleepTool{}
+	shared := []fantasy.AgentTool{first, second}
+	opts := fantasy.ProviderOptions{"anthropic": nil}
+
+	marked := markLastToolForCache(shared, opts)
+	require.Equal(t, opts, marked[1].ProviderOptions())
+	require.Nil(t, marked[0].ProviderOptions())
+	require.Same(t, second, shared[1])
+	require.Nil(t, second.ProviderOptions())
+
+	// After the last tool drops out, only the new last tool carries a marker.
+	marked = markLastToolForCache(shared[:1], opts)
+	require.Equal(t, opts, marked[0].ProviderOptions())
+	require.Nil(t, first.ProviderOptions())
+	require.Nil(t, second.ProviderOptions())
 }

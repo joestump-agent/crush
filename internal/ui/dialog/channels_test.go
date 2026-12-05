@@ -1,45 +1,21 @@
 package dialog
 
 import (
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/styles"
-	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/stretchr/testify/require"
 )
-
-type stubChannelsWorkspace struct {
-	workspace.Workspace
-	states map[string]mcp.ClientInfo
-}
-
-func (w *stubChannelsWorkspace) MCPGetStates() map[string]mcp.ClientInfo {
-	return w.states
-}
 
 func newTestChannels(t *testing.T, states map[string]mcp.ClientInfo) *Channels {
 	t.Helper()
 	s := styles.CharmtonePantera()
 	com := &common.Common{Styles: &s}
-	ws := &stubChannelsWorkspace{states: states}
-	return NewChannels(com, ws)
-}
-
-func TestChannels_EnterReconnectsSelectedChannel(t *testing.T) {
-	t.Parallel()
-
-	d := newTestChannels(t, map[string]mcp.ClientInfo{
-		"signal": {Name: "signal", State: mcp.StateConnected, Channel: true, Counts: mcp.Counts{Tools: 3}},
-	})
-
-	action := d.HandleMsg(tea.KeyPressMsg{Code: tea.KeyEnter})
-
-	reconnect, ok := action.(ActionMCPReconnect)
-	require.True(t, ok, "expected ActionMCPReconnect")
-	require.Equal(t, "signal", reconnect.ServerName)
+	return NewChannels(com, states)
 }
 
 func TestChannels_EscClosesDialog(t *testing.T) {
@@ -72,17 +48,95 @@ func TestChannels_FilterNarrowsList(t *testing.T) {
 	require.Equal(t, "signal", item.info.Name)
 }
 
-func TestChannels_OnlyShowsChannelServers(t *testing.T) {
+func TestChannels_ListsActiveOptedInAndCapableServers(t *testing.T) {
 	t.Parallel()
 
 	d := newTestChannels(t, map[string]mcp.ClientInfo{
-		"signal":     {Name: "signal", State: mcp.StateConnected, Channel: true},
-		"nonchannel": {Name: "nonchannel", State: mcp.StateConnected, Channel: false},
+		"signal": {Name: "signal", State: mcp.StateConnected, Channel: true, ChannelOptIn: true},
+		// Opted in but crashed: must stay listed rather than vanish.
+		"slack": {Name: "slack", State: mcp.StateError, ChannelOptIn: true},
+		// Declares claude/channel but was never opted in: listed so the user
+		// can see it could be enabled.
+		"webhook":    {Name: "webhook", State: mcp.StateConnected, ChannelCapable: true},
+		"nonchannel": {Name: "nonchannel", State: mcp.StateConnected},
 	})
 
 	items := d.list.FilteredItems()
-	require.Len(t, items, 1, "only channel-capable servers should appear")
-	require.Equal(t, "signal", items[0].(*ChannelItem).info.Name)
+	names := make([]string, 0, len(items))
+	for _, it := range items {
+		names = append(names, it.(*ChannelItem).info.Name)
+	}
+	require.Equal(t, []string{"signal", "slack", "webhook"}, names)
+}
+
+func TestChannelItem_InfoText(t *testing.T) {
+	t.Parallel()
+
+	s := styles.CharmtonePantera()
+	for name, tc := range map[string]struct {
+		info mcp.ClientInfo
+		want string
+	}{
+		"active channel": {
+			mcp.ClientInfo{State: mcp.StateConnected, Channel: true, ChannelOptIn: true, Counts: mcp.Counts{Tools: 3}},
+			"connected  3 tools",
+		},
+		"singular tool": {
+			mcp.ClientInfo{State: mcp.StateConnected, Channel: true, ChannelOptIn: true, Counts: mcp.Counts{Tools: 1}},
+			"connected  1 tool",
+		},
+		"capable, not opted in": {
+			mcp.ClientInfo{State: mcp.StateConnected, ChannelCapable: true, Counts: mcp.Counts{Tools: 2}},
+			"not enabled  2 tools",
+		},
+		"opted in, no capability": {
+			mcp.ClientInfo{State: mcp.StateConnected, ChannelOptIn: true},
+			"no channel capability  0 tools",
+		},
+		"opted in, errored": {
+			mcp.ClientInfo{State: mcp.StateError, ChannelOptIn: true},
+			"error",
+		},
+		"opted in, starting": {
+			mcp.ClientInfo{State: mcp.StateStarting, ChannelOptIn: true},
+			"starting",
+		},
+	} {
+		require.Equal(t, tc.want, NewChannelItem(&s, tc.info).infoText(), name)
+	}
+}
+
+func TestChannels_SetStatesRefreshesAndKeepsSelection(t *testing.T) {
+	t.Parallel()
+
+	d := newTestChannels(t, map[string]mcp.ClientInfo{
+		"alpha": {Name: "alpha", State: mcp.StateConnected, Channel: true, ChannelOptIn: true},
+		"beta":  {Name: "beta", State: mcp.StateStarting, ChannelOptIn: true},
+	})
+	d.HandleMsg(tea.KeyPressMsg{Code: tea.KeyDown})
+	require.Equal(t, "beta", d.selectedChannel().info.Name)
+
+	// beta finishes connecting and a new channel appears while the dialog
+	// is open: the list reflects both, and beta stays selected.
+	d.SetStates(map[string]mcp.ClientInfo{
+		"alpha": {Name: "alpha", State: mcp.StateConnected, Channel: true, ChannelOptIn: true},
+		"beta":  {Name: "beta", State: mcp.StateConnected, Channel: true, ChannelOptIn: true},
+		"aaa":   {Name: "aaa", State: mcp.StateConnected, Channel: true, ChannelOptIn: true},
+	})
+	require.Len(t, d.list.FilteredItems(), 3)
+	sel := d.selectedChannel()
+	require.Equal(t, "beta", sel.info.Name)
+	require.Equal(t, mcp.StateConnected, sel.info.State, "refreshed item carries the new state")
+
+	// A filter typed into the dialog survives a refresh.
+	d.HandleMsg(keyMsg('b'))
+	d.SetStates(map[string]mcp.ClientInfo{
+		"alpha": {Name: "alpha", State: mcp.StateConnected, Channel: true, ChannelOptIn: true},
+		"beta":  {Name: "beta", State: mcp.StateError, ChannelOptIn: true},
+	})
+	filtered := d.list.FilteredItems()
+	require.Len(t, filtered, 1)
+	require.Equal(t, "beta", filtered[0].(*ChannelItem).info.Name)
 }
 
 func TestChannels_ChannelsSortedByName(t *testing.T) {
@@ -173,4 +227,32 @@ func TestChannelItem_FilterMatchesName(t *testing.T) {
 	s := styles.CharmtonePantera()
 	item := NewChannelItem(&s, mcp.ClientInfo{Name: "signal-channel"})
 	require.Equal(t, "signal-channel", item.Filter())
+}
+
+// TestChannels_FitsSmallTerminal verifies that the dialog fits a small
+// terminal: the input subtracts its "> " prompt so the placeholder no
+// longer wraps, the help line is padded and truncated, and a list with no
+// room for rows is skipped instead of adding a line plus its margin.
+func TestChannels_FitsSmallTerminal(t *testing.T) {
+	t.Parallel()
+
+	states := map[string]mcp.ClientInfo{
+		"alpha": {Name: "alpha", Channel: true, ChannelOptIn: true, State: mcp.StateConnected},
+	}
+	for _, sz := range [][2]int{{20, 8}, {40, 7}, {40, 10}} {
+		lines := drawFits(t, newTestChannels(t, states), sz[0], sz[1])
+		text := strings.Join(lines, "\n")
+		require.NotContains(t, text, "│filter", "placeholder wrapped at %dx%d", sz[0], sz[1])
+		require.NotContains(t, text, "│↑", "help flush against the border at %dx%d", sz[0], sz[1])
+	}
+}
+
+// TestChannelsHelpDoesNotOfferChoosing verifies the channels help does not
+// advertise choosing, since enter does nothing there.
+func TestChannelsHelpDoesNotOfferChoosing(t *testing.T) {
+	t.Parallel()
+	for _, b := range newTestChannels(t, nil).ShortHelp() {
+		require.NotEqual(t, "choose", b.Help().Desc)
+		require.NotEqual(t, "enter", b.Help().Key)
+	}
 }

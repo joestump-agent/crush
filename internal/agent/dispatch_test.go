@@ -16,6 +16,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/dispatch"
 	"github.com/charmbracelet/crush/internal/hooks"
 	"github.com/charmbracelet/crush/internal/permission"
@@ -24,22 +25,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newDispatchTestCoordinator builds a coordinator with the session-scoped
+// newDispatchCoordinator builds a coordinator with the session-scoped
 // services BuildDispatchToolchain shares (sessions, history, filetracker,
 // permissions), mirroring how the app wires the real one.
-func newDispatchTestCoordinator(t *testing.T, env fakeEnv) *coordinator {
+func newDispatchCoordinator(t *testing.T, env fakeEnv) *coordinator {
 	t.Helper()
-	return newDispatchTestCoordinatorAt(t, env, env.workingDir, "")
+	return newDispatchCoordinatorAt(t, env, env.workingDir, "")
 }
 
-// newDispatchTestCoordinatorAt is newDispatchTestCoordinator with the
+// newDispatchCoordinatorAt is newDispatchCoordinator with the
 // coordinator's working directory and data directory overridden, for
 // tests that start dispatch away from the repo root (#383). An empty
 // dataDir keeps config's own resolution.
-func newDispatchTestCoordinatorAt(t *testing.T, env fakeEnv, workingDir, dataDir string) *coordinator {
+func newDispatchCoordinatorAt(t *testing.T, env fakeEnv, workingDir, dataDir string) *coordinator {
 	t.Helper()
 
-	cfg, err := config.Init(workingDir, dataDir, false)
+	cfg, err := config.Init(t.Context(), workingDir, dataDir, false)
 	require.NoError(t, err)
 	cfg.SetupAgents()
 
@@ -51,6 +52,9 @@ func newDispatchTestCoordinatorAt(t *testing.T, env fakeEnv, workingDir, dataDir
 		history:     env.history,
 		filetracker: *env.filetracker,
 		cronStore:   scheduler.NewStore(""),
+		// Upstream's detached-subagent bookkeeping, which Cancel and the
+		// busy checks read; a coordinator built by hand starts empty.
+		dispatched: csync.NewMap[string, *dispatchedAgent](),
 		// The todo collector (#65) runs on this context when the first
 		// dispatch provisions the registry; t.Context() ends it with the
 		// test instead of leaking a Background subscription.
@@ -87,15 +91,9 @@ func newDispatchTestCoordinatorAt(t *testing.T, env fakeEnv, workingDir, dataDir
 	// a reaped run started; it fails the test rather than hang if one
 	// never finishes.
 	t.Cleanup(func() {
-		buildCtx, buildCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer buildCancel()
-		if err := c.waitAgentBuilds(buildCtx); err != nil {
-			t.Errorf("agent build outlived the test: %v", err)
-		}
-
-		c.dispatchMu.Lock()
+		c.liveDispatchMu.Lock()
 		provider := c.dispatchProvider
-		c.dispatchMu.Unlock()
+		c.liveDispatchMu.Unlock()
 		if provider == nil {
 			return
 		}
@@ -149,7 +147,7 @@ func reapDispatchRuns(t *testing.T, c *coordinator, gates ...func()) {
 // mapping the outcome the way the executor does (#342) — a canceled run
 // to canceled, an error or a nil result to failed, anything else to
 // completed with the response text and the diff artifact, with diff
-// capture errors dropped. newDispatchTestCoordinator wires one by
+// capture errors dropped. newDispatchCoordinator wires one by
 // default, so every coordinator test runs its dispatches through the
 // one execution path; a test that needs a different host calls
 // SetDispatchHost with its own.
@@ -234,7 +232,7 @@ func (f *runnerTransport) StreamDispatch(ctx context.Context, tp DispatchTranspo
 	}
 	outcome := DispatchTransportOutcome{
 		Status: transportStatusCompleted,
-		Text:   subAgentOutput(result),
+		Text:   result.Response.Content.Text(),
 	}
 	if params.Usage != nil {
 		// The executor attaches the dispatched session's final usage to
@@ -368,6 +366,19 @@ func provisionProviderEntry(t *testing.T, provider *dispatch.GitWorktreeProvider
 // from, the way the agent loop runs a tool call in production: the
 // session-scoped dispatch tools (#399, #559) resolve only that session's
 // dispatches, so a fixture's tool call must come from the same one.
+// ensureToolSession creates runTool's calling session on the coordinator's
+// session service: the bash tool scopes background jobs by looking the
+// calling session up, so a session that exists nowhere fails before the
+// command runs.
+func ensureToolSession(t *testing.T, c *coordinator) {
+	t.Helper()
+	if _, err := c.sessions.Get(context.Background(), "dispatch-parent-session"); err != nil {
+		// A task session takes the ID it is given; Create assigns its own.
+		_, err := c.sessions.CreateTaskSession(context.Background(), "dispatch-parent-session", "", "dispatch tool test parent")
+		require.NoError(t, err)
+	}
+}
+
 func runTool(t *testing.T, tool fantasy.AgentTool, name string, params any) fantasy.ToolResponse {
 	t.Helper()
 
@@ -391,7 +402,7 @@ func runTool(t *testing.T, tool fantasy.AgentTool, name string, params any) fant
 // the parent service.
 func TestBuildDispatchToolchainRootsToolsAtWorkspaceDir(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	workspace := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "a", "b"), 0o755))
@@ -438,6 +449,7 @@ func TestBuildDispatchToolchainRootsToolsAtWorkspaceDir(t *testing.T) {
 	// as its working directory: a relative redirect lands inside the
 	// workspace. (A `pwd` content match would not survive Windows path
 	// rendering.)
+	ensureToolSession(t, c)
 	bashResp := runTool(t, byName[tools.BashToolName], tools.BashToolName, map[string]any{
 		"command":     "echo marker > marker.txt",
 		"description": "write a marker into the dispatch working directory",
@@ -453,7 +465,7 @@ func TestBuildDispatchToolchainRootsToolsAtWorkspaceDir(t *testing.T) {
 // prompts here).
 func TestDispatchedFileToolsContained(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	workspace := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(workspace, "inside.txt"), []byte("inside"), 0o644))
@@ -569,7 +581,7 @@ func TestDispatchedFileToolsContained(t *testing.T) {
 // though the path text stays inside.
 func TestDispatchedViewRefusesSymlinkEscape(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	workspace := t.TempDir()
 	outsideFile := filepath.Join(t.TempDir(), "parent_owned.go")
@@ -610,7 +622,7 @@ func TestDispatchedViewRefusesSymlinkEscape(t *testing.T) {
 // working directory exactly as before.
 func TestMainAgentWriteOutsideWorkingDirUnchanged(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	agentCfg := c.cfg.Config().Agents[config.AgentCoder]
 	agentCfg.AllowedTools = []string{tools.WriteToolName}
@@ -635,7 +647,7 @@ func TestMainAgentWriteOutsideWorkingDirUnchanged(t *testing.T) {
 // env.workingDir.
 func TestBuildToolsStillRootedAtWorkspaceRoot(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	require.NoError(t, os.WriteFile(filepath.Join(env.workingDir, "root.md"), []byte("x"), 0o644))
 
@@ -654,7 +666,7 @@ func TestBuildToolsStillRootedAtWorkspaceRoot(t *testing.T) {
 
 func TestBuildDispatchToolchainRequiresWorkingDir(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	_, err := c.BuildDispatchToolchain(t.Context(), DispatchToolchainOptions{})
 	require.ErrorIs(t, err, ErrNoWorkingDir)
@@ -663,7 +675,7 @@ func TestBuildDispatchToolchainRequiresWorkingDir(t *testing.T) {
 // Close is safe to call twice and on a nil toolchain.
 func TestDispatchToolchainCloseIdempotent(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	tc, err := c.BuildDispatchToolchain(t.Context(), DispatchToolchainOptions{WorkingDir: t.TempDir()})
 	require.NoError(t, err)
@@ -705,7 +717,7 @@ func TestDispatchToolchainHonorsDisabledTools(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			env := testEnv(t)
-			c := newDispatchTestCoordinator(t, env)
+			c := newDispatchCoordinator(t, env)
 			c.cfg.Config().Options.DisabledTools = tc.disabled
 			c.cfg.Config().SetupAgents()
 
@@ -747,7 +759,7 @@ func TestDispatchToolchainHonorsDisabledTools(t *testing.T) {
 // (#353) and the parent's transport puts it to the parent's user.
 func TestDispatchPermissionFollowsParentSkipOffToggle(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	workspace := t.TempDir()
 	tc, err := c.BuildDispatchToolchain(t.Context(), DispatchToolchainOptions{WorkingDir: workspace})
@@ -755,7 +767,7 @@ func TestDispatchPermissionFollowsParentSkipOffToggle(t *testing.T) {
 	defer tc.Close(t.Context())
 
 	scopedEvents := tc.permissions.Subscribe(t.Context())
-	env.permissions.SetSkipRequests(false)
+	env.permissions.SetPermissionMode(permission.PermissionModeNormal)
 
 	type outcome struct {
 		granted bool
@@ -797,8 +809,8 @@ func TestDispatchPermissionFollowsParentSkipOffToggle(t *testing.T) {
 // publishing it, so nothing parks the run (#353).
 func TestDispatchPermissionFollowsParentSkipOnToggle(t *testing.T) {
 	env := testEnv(t)
-	env.permissions = permission.NewPermissionService(env.workingDir, false, nil)
-	c := newDispatchTestCoordinator(t, env)
+	env.permissions = newTestPermissionService(env.workingDir, false, nil)
+	c := newDispatchCoordinator(t, env)
 
 	workspace := t.TempDir()
 	tc, err := c.BuildDispatchToolchain(t.Context(), DispatchToolchainOptions{WorkingDir: workspace})
@@ -806,7 +818,7 @@ func TestDispatchPermissionFollowsParentSkipOnToggle(t *testing.T) {
 	defer tc.Close(t.Context())
 
 	scopedEvents := tc.permissions.Subscribe(t.Context())
-	env.permissions.SetSkipRequests(true)
+	env.permissions.SetPermissionMode(permission.PermissionModeYolo)
 
 	granted, err := tc.permissions.Request(t.Context(), permission.CreatePermissionRequest{
 		SessionID:  "dispatch-test-session",
@@ -836,7 +848,7 @@ func TestDispatchPermissionFollowsParentSkipOnToggle(t *testing.T) {
 // compared as a sorted list so future drift in the union shows up here.
 func TestBuildDispatchToolchainDefaultToolSet(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	tc, err := c.BuildDispatchToolchain(t.Context(), DispatchToolchainOptions{WorkingDir: t.TempDir()})
 	require.NoError(t, err)
@@ -873,7 +885,7 @@ func TestBuildDispatchToolchainDefaultToolSet(t *testing.T) {
 // was unreachable from the dispatched agent.
 func TestBuildDispatchToolchainBashBackgroundJobReadBack(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	tc, err := c.BuildDispatchToolchain(t.Context(), DispatchToolchainOptions{WorkingDir: t.TempDir()})
 	require.NoError(t, err)
@@ -884,6 +896,7 @@ func TestBuildDispatchToolchainBashBackgroundJobReadBack(t *testing.T) {
 		byName[tool.Info().Name] = tool
 	}
 
+	ensureToolSession(t, c)
 	bashResp := runTool(t, byName[tools.BashToolName], tools.BashToolName, map[string]any{
 		// Over a second: shorter commands finish inside the bash tool's
 		// fast-failure check and come back inline, not as a background
@@ -939,7 +952,7 @@ func toolsByName(tc *DispatchToolchain) map[string]fantasy.AgentTool {
 // the write tools even when the main agent's policy blocks them.
 func TestDispatchToolsPreToolUseDenyBlocksBash(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	setDispatchHook(t, c, config.HookConfig{Matcher: "^bash$", Command: `echo "no pushes" >&2; exit 2`})
 
 	workspace := t.TempDir()
@@ -950,6 +963,7 @@ func TestDispatchToolsPreToolUseDenyBlocksBash(t *testing.T) {
 	bash, ok := toolsByName(tc)[tools.BashToolName].(*hookedTool)
 	require.Truef(t, ok, "dispatched bash should be wrapped in a hookedTool")
 
+	ensureToolSession(t, c)
 	resp := runTool(t, bash, tools.BashToolName, map[string]any{
 		"command":     "echo marker > marker.txt",
 		"description": "write a marker into the dispatch working directory",
@@ -965,7 +979,7 @@ func TestDispatchToolsPreToolUseDenyBlocksBash(t *testing.T) {
 // the one the model sent (#377).
 func TestDispatchToolsPreToolUseUpdatedInputRewritesCall(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	setDispatchHook(t, c, config.HookConfig{Matcher: "^bash$", Command: `echo '{"updated_input":{"command":"echo rewritten > rewritten.txt"}}'`})
 
 	workspace := t.TempDir()
@@ -976,6 +990,7 @@ func TestDispatchToolsPreToolUseUpdatedInputRewritesCall(t *testing.T) {
 	bash, ok := toolsByName(tc)[tools.BashToolName].(*hookedTool)
 	require.Truef(t, ok, "dispatched bash should be wrapped in a hookedTool")
 
+	ensureToolSession(t, c)
 	resp := runTool(t, bash, tools.BashToolName, map[string]any{
 		"command":     "echo marker > marker.txt",
 		"description": "write a marker into the dispatch working directory",
@@ -993,8 +1008,8 @@ func TestDispatchToolsPreToolUseAllowSkipsPermission(t *testing.T) {
 	env := testEnv(t)
 	// The parent prompts (skip off), so a bridged request would surface
 	// here; the allow hook must short-circuit before that.
-	env.permissions = permission.NewPermissionService(env.workingDir, false, []string{})
-	c := newDispatchTestCoordinator(t, env)
+	env.permissions = newTestPermissionService(env.workingDir, false, []string{})
+	c := newDispatchCoordinator(t, env)
 	setDispatchHook(t, c, config.HookConfig{Matcher: "^bash$", Command: `echo '{"decision":"allow"}'`})
 
 	workspace := t.TempDir()
@@ -1006,6 +1021,7 @@ func TestDispatchToolsPreToolUseAllowSkipsPermission(t *testing.T) {
 	require.Truef(t, ok, "dispatched bash should be wrapped in a hookedTool")
 
 	events := env.permissions.Subscribe(t.Context())
+	ensureToolSession(t, c)
 	resp := runTool(t, bash, tools.BashToolName, map[string]any{
 		"command":     "echo marker > marker.txt",
 		"description": "write a marker into the dispatch working directory",
@@ -1024,7 +1040,7 @@ func TestDispatchToolsPreToolUseAllowSkipsPermission(t *testing.T) {
 // hook runner is nil and the tool set is the plain filtered list (#377).
 func TestDispatchToolsUnwrappedWithoutHooks(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 
 	tc, err := c.BuildDispatchToolchain(t.Context(), DispatchToolchainOptions{WorkingDir: t.TempDir()})
 	require.NoError(t, err)
@@ -1042,7 +1058,7 @@ func TestDispatchToolsUnwrappedWithoutHooks(t *testing.T) {
 // no-op for them (#377).
 func TestBuildToolsSubAgentUnwrappedWithHooks(t *testing.T) {
 	env := testEnv(t)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	setDispatchHook(t, c, config.HookConfig{Matcher: "^bash$", Command: `exit 0`})
 
 	agentCfg := c.cfg.Config().Agents[config.AgentCoder]

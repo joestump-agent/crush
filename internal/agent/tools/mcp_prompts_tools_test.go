@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/config"
-	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/permission/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -13,7 +13,7 @@ import (
 // free-form map argument, which must render as an object parameter.
 func TestMCPPromptTools_Info(t *testing.T) {
 	cfg := config.NewTestStore(&config.Config{})
-	perms := permission.NewPermissionService(cfg.WorkingDir(), false, nil)
+	perms := testutil.NewSkipService(cfg.WorkingDir(), false, nil)
 
 	list := NewListMCPPromptsTool(cfg, perms).Info()
 	require.Equal(t, ListMCPPromptsToolName, list.Name)

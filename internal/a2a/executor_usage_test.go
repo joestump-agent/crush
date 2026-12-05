@@ -141,7 +141,8 @@ func TestExecuteUsageFailureShipsNoMetadata(t *testing.T) {
 		exec := newBoundExecutor(&fakeRunner{result: textResult("done")}, WithUsage(
 			func(context.Context) (agent.Usage, error) {
 				return agent.Usage{}, errors.New("session row gone")
-			}))
+			},
+		))
 		_, ok := terminalUsage(t, executedTerminal(t, exec))
 		require.False(t, ok, "a failing usage closure ships no usage metadata")
 	})

@@ -44,7 +44,7 @@ func (m *UI) focusedLiveDispatchSessionID() string {
 	if m.state != uiChat || m.focus != uiFocusMain {
 		return ""
 	}
-	block, ok := m.chat.ItemAt(m.chat.Selected()).(*chat.DispatchToolMessageItem)
+	block, ok := m.chat.MessageItemAt(m.chat.Selected()).(*chat.DispatchToolMessageItem)
 	if !ok || !block.IsLive() {
 		return ""
 	}

@@ -43,14 +43,6 @@ type e2eHarness struct {
 	// cannot leave behind background readers (and therefore unclosed
 	// response bodies) after returning.
 	sseWG sync.WaitGroup
-
-	// afterWorkspaceTeardown, when set, runs inside the harness's
-	// cleanup immediately after the workspace-teardown wait returns.
-	// It is the only place a test can assert on state that becomes
-	// true only once every shutdown hook has completed: cleanups a
-	// test body registers itself run BEFORE the harness's, because
-	// t.Cleanup is LIFO and the harness registered first.
-	afterWorkspaceTeardown func()
 }
 
 // installServer attaches a fresh Server (with a custom shutdown
@@ -128,34 +120,12 @@ func newE2EHarness(t *testing.T) *e2eHarness {
 	return h
 }
 
-// workspaceTeardownTimeout bounds the harness's wait for workspace
-// teardown during cleanup. It only has to cover the create/detach
-// grace windows the test configures (hundreds of milliseconds), so a
-// long ceiling costs nothing on the happy path and turns a genuine
-// regression into a named failure instead of a hung test binary.
-const workspaceTeardownTimeout = 30 * time.Second
-
 // newRealCreateHarness builds an in-process server WITHOUT any
 // pre-inserted workspace, intended for tests that drive the real
 // [backend.CreateWorkspace] HTTP path (path-dedupe scenario). It
 // isolates HOME/XDG_* via [t.Setenv] so [config.Init] doesn't read
 // the host machine's config, which means callers MUST NOT mark the
 // test as parallel.
-//
-// Those t.TempDir calls, plus the data directory the test passes to
-// POST /v1/workspaces, are removed by the testing package's own
-// cleanup — which is registered HERE, and therefore runs LAST. A
-// workspace created over HTTP owns a pooled DB connection inside one
-// of those directories, and the connection is closed by the
-// workspace's teardown hook, which fires on a grace timer's goroutine
-// well after the test body returns. Windows cannot unlink a file that
-// still has an open handle, so the removal fails and the testing
-// package attributes it to the test.
-//
-// The wait below is registered before installServer so LIFO cleanup
-// ordering places it after hs.Close and sseWG.Wait (which is what
-// makes the streams drop and arms the detach timers) and before the
-// t.TempDir removals above.
 func newRealCreateHarness(t *testing.T) *e2eHarness {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
@@ -164,23 +134,6 @@ func newRealCreateHarness(t *testing.T) *e2eHarness {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 
 	h := &e2eHarness{}
-	t.Cleanup(func() {
-		if h.backend == nil {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), workspaceTeardownTimeout)
-		defer cancel()
-		// t.Errorf, not require: a FailNow here would runtime.Goexit
-		// out of the cleanup chain and skip every remaining cleanup,
-		// including the t.TempDir removals this hook exists to
-		// protect. Fail the test and let cleanup finish.
-		if err := backend.WaitForWorkspaceTeardownForTest(ctx, h.backend); err != nil {
-			t.Errorf("workspace teardown did not complete before temp dir cleanup: %v", err)
-		}
-		if h.afterWorkspaceTeardown != nil {
-			h.afterWorkspaceTeardown()
-		}
-	})
 	h.installServer(t)
 	return h
 }
@@ -287,6 +240,12 @@ func decodeSSEEnvelope(p pubsub.Payload) (any, bool) {
 			return nil, false
 		}
 		return e, true
+	case pubsub.PayloadTypeClientSession:
+		var e pubsub.Event[proto.ClientSession]
+		if err := json.Unmarshal(p.Payload, &e); err != nil {
+			return nil, false
+		}
+		return e, true
 	case pubsub.PayloadTypeMessage:
 		var e pubsub.Event[proto.Message]
 		if err := json.Unmarshal(p.Payload, &e); err != nil {
@@ -305,8 +264,30 @@ func decodeSSEEnvelope(p pubsub.Payload) (any, bool) {
 			return nil, false
 		}
 		return e, true
+	case pubsub.PayloadTypeHostTheme:
+		var e pubsub.Event[proto.HostThemeState]
+		if err := json.Unmarshal(p.Payload, &e); err != nil {
+			return nil, false
+		}
+		return e, true
 	}
 	return nil, false
+}
+
+// setCurrentSession reports the session the given client is viewing
+// via the HTTP surface, mirroring the TUI's session-switch report.
+func (h *e2eHarness) setCurrentSession(t *testing.T, ctx context.Context, workspaceID, clientID, sessionID string) {
+	t.Helper()
+	body, err := json.Marshal(proto.CurrentSession{SessionID: sessionID})
+	require.NoError(t, err)
+	reqURL := h.httpSrv.URL + "/v1/workspaces/" + workspaceID + "/current-session?client_id=" + clientID
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(body))
+	require.NoError(t, err)
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := h.httpSrv.Client().Do(httpReq)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
 // grantPermission posts a permission grant via the HTTP surface and
@@ -433,21 +414,22 @@ func TestE2E_TwoClientsReceiveSameMessage(t *testing.T) {
 	// release the pooled DB connection so Windows can clean up
 	// the temp data directory.
 	wsDataDir := ws.Cfg.Config().Options.DataDirectory
-	var dbReleased atomic.Bool
+	released := make(chan struct{})
 	backend.SetWorkspaceShutdownFnForTest(ws, func() {
 		_ = db.Release(wsDataDir)
-		dbReleased.Store(true)
+		close(released)
 	})
-	// Assert the ordering the Windows failure depends on. This runs
-	// after the harness's teardown wait and before t.TempDir removes
-	// wsDataDir, so it fails loudly on any platform if the wait ever
-	// stops actually waiting — rather than only on Windows, only
-	// sometimes, and reported as someone else's cleanup error.
-	h.afterWorkspaceTeardown = func() {
-		if !dbReleased.Load() {
-			t.Errorf("pooled DB connection must be released before the data dir is removed")
+	// Registered before the stream cancels so LIFO cleanup runs it
+	// after both streams have dropped. The workspace is only torn
+	// down once its detach grace expires, and the data directory
+	// cannot be removed on Windows until that release happens.
+	t.Cleanup(func() {
+		select {
+		case <-released:
+		case <-time.After(10 * time.Second):
+			t.Error("workspace was not released after both clients detached")
 		}
-	}
+	})
 
 	evcA, cancelA := h.subscribeSSE(t, ctx, ws.ID, cidA)
 	t.Cleanup(cancelA)
@@ -507,6 +489,13 @@ func TestE2E_PermissionFlowCrossClient(t *testing.T) {
 	// Drive the permission request from a goroutine simulating the
 	// tool path. Request blocks until resolved; capture the outcome.
 	const sessionID = "s-perm"
+
+	// Permission prompts are session-scoped: only clients viewing the
+	// session observe the request. Both clients view it here, which
+	// is what makes the cross-client flow below possible at all.
+	h.setCurrentSession(t, ctx, h.workspace.ID, cidA, sessionID)
+	h.setCurrentSession(t, ctx, h.workspace.ID, cidB, sessionID)
+
 	const toolCallID = "tc-1"
 	type result struct {
 		granted bool
@@ -570,6 +559,150 @@ func TestE2E_PermissionFlowCrossClient(t *testing.T) {
 		Action:     proto.PermissionAllow,
 	})
 	require.False(t, resolvedB, "client B's follow-up grant must report already resolved")
+}
+
+// TestE2E_PermissionScopedToViewingClients verifies that permission
+// prompts are routed only to clients viewing the owning session: a
+// request raised while a client views another session never reaches
+// that client's stream, and switching into the owning session
+// re-delivers the still-pending request. Viewers of the same session
+// both observe the resolution notification.
+func TestE2E_PermissionScopedToViewingClients(t *testing.T) {
+	t.Parallel()
+	h := newE2EHarness(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	cidA := uuid.New().String()
+	cidB := uuid.New().String()
+
+	evcA, cancelA := h.subscribeSSE(t, ctx, h.workspace.ID, cidA)
+	t.Cleanup(cancelA)
+	evcB, cancelB := h.subscribeSSE(t, ctx, h.workspace.ID, cidB)
+	t.Cleanup(cancelB)
+
+	h.waitForAttached(t, 2)
+
+	const sessionA = "s-a"
+	const sessionB = "s-b"
+	h.setCurrentSession(t, ctx, h.workspace.ID, cidA, sessionA)
+	h.setCurrentSession(t, ctx, h.workspace.ID, cidB, sessionB)
+
+	const toolCallID = "tc-scoped"
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = h.app.Permissions.Request(ctx, permission.CreatePermissionRequest{
+			SessionID:   sessionA,
+			ToolCallID:  toolCallID,
+			ToolName:    "view",
+			Description: "read a file",
+			Action:      "read",
+			Path:        h.workspace.Path,
+		})
+	}()
+	// Unblock the request on failure paths before waiting on done.
+	t.Cleanup(func() { cancel(); <-done })
+
+	// The client viewing the owning session receives the request.
+	reqCtx, reqCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer reqCancel()
+	reqEv, ok := drainUntil(reqCtx, evcA, func(e pubsub.Event[proto.PermissionRequest]) bool {
+		return e.Payload.ToolCallID == toolCallID
+	})
+	require.True(t, ok, "client viewing the owning session must receive the request")
+
+	// The client viewing another session must not. A 500ms absence
+	// window is generous given the in-process transport.
+	absCtx, absCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer absCancel()
+	_, leaked := drainUntil(absCtx, evcB, func(e pubsub.Event[proto.PermissionRequest]) bool {
+		return e.Payload.ToolCallID == toolCallID
+	})
+	require.False(t, leaked, "client viewing another session must not receive the request")
+
+	// Switching client B into the owning session re-publishes the
+	// still-pending request.
+	h.setCurrentSession(t, ctx, h.workspace.ID, cidB, sessionA)
+	repub, ok := drainUntil(reqCtx, evcB, func(e pubsub.Event[proto.PermissionRequest]) bool {
+		return e.Payload.ToolCallID == toolCallID
+	})
+	require.True(t, ok, "switching into the owning session must re-deliver the pending request")
+	require.Equal(t, reqEv.Payload.ID, repub.Payload.ID, "re-delivery must carry the same pending request")
+
+	// Both viewers observe the resolution notification.
+	resolved := h.grantPermission(t, ctx, h.workspace.ID, proto.PermissionGrant{
+		Permission: reqEv.Payload,
+		Action:     proto.PermissionAllow,
+	})
+	require.True(t, resolved)
+	<-done
+	for i, evc := range []<-chan any{evcA, evcB} {
+		_, ok := drainUntil(reqCtx, evc, func(e pubsub.Event[proto.PermissionNotification]) bool {
+			return e.Payload.ToolCallID == toolCallID && e.Payload.Granted
+		})
+		require.True(t, ok, "viewer %d must receive the granting notification", i)
+	}
+}
+
+// TestE2E_UnansweredPromptDoesNotBlockOtherSessions guards against an
+// unanswered prompt in one session holding back another session's prompt.
+func TestE2E_UnansweredPromptDoesNotBlockOtherSessions(t *testing.T) {
+	t.Parallel()
+	h := newE2EHarness(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	var wg sync.WaitGroup
+	t.Cleanup(func() { cancel(); wg.Wait() })
+	for i, session := range []string{"s-a", "s-b"} {
+		cid := uuid.New().String()
+		evc, cancelSSE := h.subscribeSSE(t, ctx, h.workspace.ID, cid)
+		t.Cleanup(cancelSSE)
+		h.waitForAttached(t, i+1)
+		h.setCurrentSession(t, ctx, h.workspace.ID, cid, session)
+		wg.Go(func() {
+			_, _ = h.app.Permissions.Request(ctx, permission.CreatePermissionRequest{
+				SessionID:  session,
+				ToolCallID: "tc-" + session,
+				ToolName:   "bash",
+				Action:     "execute",
+				Path:       h.workspace.Path,
+			})
+		})
+		// Session A's prompt is left unanswered.
+		_, ok := drainUntil(ctx, evc, func(e pubsub.Event[proto.PermissionRequest]) bool {
+			return e.Payload.ToolCallID == "tc-"+session
+		})
+		require.True(t, ok, "session %s's prompt never reached its client", session)
+	}
+}
+
+// TestE2E_AutoApproveSession guards the endpoint `crush run` uses to grant
+// its own session's permission requests without a prompt.
+func TestE2E_AutoApproveSession(t *testing.T) {
+	t.Parallel()
+	h := newE2EHarness(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(cancel)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		h.httpSrv.URL+"/v1/workspaces/"+h.workspace.ID+"/sessions/s-run/auto-approve", nil)
+	require.NoError(t, err)
+	resp, err := h.httpSrv.Client().Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	granted, err := h.app.Permissions.Request(ctx, permission.CreatePermissionRequest{
+		SessionID:  "s-run",
+		ToolCallID: "tc-run",
+		ToolName:   "write",
+		Action:     "write",
+		Path:       h.workspace.Path,
+	})
+	require.NoError(t, err)
+	require.True(t, granted)
 }
 
 // TestE2E_KillingClientASSEDoesNotBreakClientB covers PLAN item 6

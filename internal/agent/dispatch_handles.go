@@ -18,9 +18,9 @@ import (
 // never provisions the workspace: before the first dispatch there is
 // no registry and nothing is live (#370).
 func (c *coordinator) DispatchLive(sessionID string) []dispatch.TodoSnapshot {
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	collector := c.dispatchCollector
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	if collector == nil {
 		return nil
 	}
@@ -35,9 +35,9 @@ func (c *coordinator) DispatchLive(sessionID string) []dispatch.TodoSnapshot {
 // never provisions the workspace: before the first dispatch every
 // handle is unknown (#370).
 func (c *coordinator) DispatchByHandle(sessionID, handle string) (dispatch.TodoSnapshot, bool) {
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	collector := c.dispatchCollector
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	if collector == nil {
 		return dispatch.TodoSnapshot{}, false
 	}

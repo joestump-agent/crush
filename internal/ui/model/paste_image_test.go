@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
@@ -21,7 +21,7 @@ func imageCapableConfig() *config.Config {
 	providers.Set("test-provider", config.ProviderConfig{
 		ID: "test-provider",
 		Models: []catwalk.Model{
-			{ID: "test-model", SupportsImages: true},
+			{ID: "test-model", Capabilities: catwalk.Capabilities{Vision: true}},
 		},
 	})
 	return &config.Config{

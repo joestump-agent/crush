@@ -219,7 +219,8 @@ func (f *ServerFactory) ResolveExternalAgent(ctx context.Context, p agent.Extern
 	// selection cannot wander to another URL the card listed.
 	pinnedCard := *card
 	pinnedCard.SupportedInterfaces = []*a2aspec.AgentInterface{iface}
-	client, err := a2aclient.NewFromCard(ctx, &pinnedCard,
+	client, err := a2aclient.NewFromCard(
+		ctx, &pinnedCard,
 		a2aclient.WithJSONRPCTransport(httpClient),
 		a2aclient.WithCallInterceptors(&externalAuthInterceptor{origin: pinned, token: p.Token}),
 	)

@@ -268,7 +268,7 @@ func TestDispatchTransportStreamErrorCancelsRun(t *testing.T) {
 // exercise what production executes.
 func assembleFromTransport(t *testing.T, run dispatchRun, outcome DispatchTransportOutcome) dispatch.DispatchResult {
 	t.Helper()
-	c := newDispatchTestCoordinator(t, testEnv(t))
+	c := newDispatchCoordinator(t, testEnv(t))
 	return c.assembleTerminalDispatchResult(t.Context(), run, dispatchNaturalOutcomeFromTransport(outcome))
 }
 

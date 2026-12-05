@@ -3,8 +3,8 @@
 // docs/notes/2026-05-11-client-server-socket-init-race.md (item F5).
 //
 // It lives in its own directory so it can build even if other test
-// files in internal/cmd are temporarily broken: it needs the cmd
-// package's code, which its test binary runs as crush, not its tests.
+// files in internal/cmd are temporarily broken — this test only needs
+// the binary, not the cmd package.
 package clientserverrace_test
 
 import (
@@ -50,17 +50,17 @@ func TestClientServerSpawnRace(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("skipping unix-socket specific race test on windows")
 	}
-	// The test binary runs as crush in the children (#429).
-	if crushBinErr != nil {
-		t.Fatalf("no crush binary to test: %v", crushBinErr)
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("skipping: 'go' not available on PATH")
 	}
-	bin := crushBin
+
+	repoRoot := repoRootFromTest(t)
+	bin := buildCrushBinary(t, repoRoot)
 
 	// Use /tmp directly so the unix socket path stays under the
 	// 104-char sockaddr_un limit on darwin. t.TempDir() can return a
-	// path inside /var/folders/... that is too long. TestMain reaps
-	// these directories when a killed run leaves one behind.
-	runDir, err := os.MkdirTemp("/tmp", runDirPrefix)
+	// path inside /var/folders/... that is too long.
+	runDir, err := os.MkdirTemp("/tmp", "crush-race-")
 	if err != nil {
 		t.Fatalf("mkdtemp: %v", err)
 	}
@@ -84,7 +84,6 @@ func TestClientServerSpawnRace(t *testing.T) {
 
 	env := append(
 		os.Environ(),
-		runAsCrushEnv+"=1",
 		"CRUSH_CLIENT_SERVER=1",
 		"XDG_CACHE_HOME="+cacheHome,
 		"XDG_DATA_HOME="+dataHome,
@@ -165,17 +164,16 @@ func TestClientServerSpawnRace(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), clientTimeout)
 			defer cancel()
 
-			// `crush run` exercises connectToServer (which is where
-			// the readiness race lives). On a fresh sandbox the
-			// command may legitimately keep running past the race
-			// (e.g. waiting on event subscriptions); the context
-			// timeout above bounds that. We assert race outcomes
-			// purely from output, not exit code.
+			// `crush logout` exercises connectToServer (which is
+			// where the readiness race lives) and, unlike `crush
+			// run`, spawns a server when none is running. The
+			// context timeout above bounds the run. We assert race
+			// outcomes purely from output, not exit code.
 			c := exec.CommandContext(
 				ctx, bin,
 				"--host", host,
 				"--cwd", cwd,
-				"run", "hi",
+				"logout", "hyper",
 			)
 			c.Env = env
 			var outBuf, errBuf strings.Builder
@@ -260,9 +258,110 @@ func pingHealth(socketPath string) error {
 	return nil
 }
 
+// repoRootFromTest walks up from this test file's directory to find
+// the repo root (the directory containing go.mod). Walking up by a
+// fixed count is fragile across reorganisations.
+func repoRootFromTest(t *testing.T) string {
+	t.Helper()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	dir := cwd
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatalf("could not find go.mod walking up from %s", cwd)
+		}
+		dir = parent
+	}
+}
+
+// buildCrushBinary builds the crush binary once at the start of the
+// test and returns the absolute path. Subsequent t.Cleanup removes
+// the built artefact.
+func buildCrushBinary(t *testing.T, repoRoot string) string {
+	t.Helper()
+
+	binDir, err := os.MkdirTemp("", "crush-race-bin-")
+	if err != nil {
+		t.Fatalf("mkdtemp bin: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(binDir) })
+
+	binPath := filepath.Join(binDir, "crush")
+
+	// A cold build takes minutes on a slow CI runner, so it gets the time
+	// the test run has left, less a moment to report a failure, rather
+	// than a fixed budget a busy runner overruns.
+	ctx := context.Background()
+	if deadline, ok := t.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-30*time.Second))
+		defer cancel()
+	}
+
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, ".")
+	cmd.Dir = repoRoot
+	// Match the project's standard build flags. CGO_ENABLED=0 keeps
+	// the binary statically linked and avoids surprising the test on
+	// hosts without a C toolchain.
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go build crush: %v\n%s", err, out)
+	}
+	return binPath
+}
+
 // shutdownServer best-effort terminates any crush server bound to
-// socketPath, logging through t.
+// socketPath by POSTing to /v1/control. We don't import the project's
+// own client package to keep this test free of internal API churn.
 func shutdownServer(t *testing.T, socketPath string) {
 	t.Helper()
-	shutdownSocket(socketPath, t.Logf)
+	if _, err := os.Stat(socketPath); err != nil {
+		return
+	}
+
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", socketPath)
+		},
+	}
+	hc := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	defer tr.CloseIdleConnections()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	body := strings.NewReader(`{"command":"shutdown"}`)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"http://crush.local/v1/control", body)
+	if err != nil {
+		t.Logf("shutdown: build request: %v", err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		// Server may already be gone — not an error.
+		t.Logf("shutdown: %v (probably already exited)", err)
+		return
+	}
+	_ = resp.Body.Close()
+
+	// Wait briefly for the socket to disappear so the next test
+	// using the same path doesn't race.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(socketPath); err != nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

@@ -72,31 +72,27 @@ type Service interface {
 	Get(ctx context.Context, id string) (Session, error)
 	GetLast(ctx context.Context) (Session, error)
 	List(ctx context.Context) ([]Session, error)
-	// ListChildren returns the sessions whose ParentSessionID is the
-	// given session, oldest first (creation order) — the inverse of List's
-	// parent-only filter (#314). Includes every child kind (task
-	// sessions and title sessions); callers filter by kind.
-	ListChildren(ctx context.Context, parentID string) ([]Session, error)
-	// ListAllChildren returns every child session of every parent in
-	// one grouped query (#408), grouped by parent and oldest-created
-	// first. Includes every child kind; callers filter by kind.
-	// Never contains a top-level session.
-	ListAllChildren(ctx context.Context) ([]Session, error)
 	Save(ctx context.Context, session Session) (Session, error)
 	SetChannel(ctx context.Context, sessionID, channel string) (Session, error)
 	UpdateTitleAndUsage(ctx context.Context, sessionID, title string, promptTokens, completionTokens int64, cost float64) error
-	// AddCost atomically adds delta to the session's cost without writing
-	// any other column, so concurrent full-row saves cannot clobber it.
-	AddCost(ctx context.Context, sessionID string, delta float64) error
-	// AddSessionUsage atomically adds a dispatched agent's usage — token
-	// totals and cost — to the session without writing any other column,
-	// so concurrent full-row saves cannot clobber the increment (#364).
-	AddSessionUsage(ctx context.Context, sessionID string, promptTokens, completionTokens int64, cost float64) error
 	Rename(ctx context.Context, id string, title string) error
 	Delete(ctx context.Context, id string) error
 	MCPDisabledServers(ctx context.Context) ([]string, error)
 	SetMCPServerDisabled(ctx context.Context, name string, disabled bool) error
 	MCPServersEnabled(ctx context.Context) ([]string, error)
+	// ListChildren returns the sessions whose parent is parentID.
+	ListChildren(ctx context.Context, parentID string) ([]Session, error)
+	// ListAllChildren returns every child session of every parent in
+	// one query, for listing dispatch children across sessions.
+	ListAllChildren(ctx context.Context) ([]Session, error)
+	// AddCost atomically adds delta to the session's cost.
+	AddCost(ctx context.Context, sessionID string, delta float64) error
+	// AddSessionUsage atomically adds a dispatched agent's usage to the
+	// session.
+	AddSessionUsage(ctx context.Context, sessionID string, promptTokens, completionTokens int64, cost float64) error
+	SkillsDisabled(ctx context.Context) ([]string, error)
+	SetSkillDisabled(ctx context.Context, name string, disabled, configDisabled bool) error
+	SkillsEnabled(ctx context.Context) ([]string, error)
 
 	// Agent tool session management
 	CreateAgentToolSessionID(messageID, toolCallID string) string
@@ -172,83 +168,62 @@ func (s *service) Delete(ctx context.Context, id string) error {
 		return err
 	}
 
-	// Descendants breadth-first, level by level, so the cascade handles
-	// any depth of delegation, not just one (#418). The visited set
-	// guards against a parent cycle.
-	visited := map[string]bool{id: true}
-	var levels [][]db.Session
-	queue, err := qtx.ListChildSessions(ctx, sql.NullString{String: id, Valid: true})
+	// Sub-agent sessions point at their parent without a foreign key, so
+	// they have to be removed explicitly or they (and their messages and
+	// file history) would stay in the database with nothing referencing
+	// them.
+	descendants, err := qtx.ListDescendantSessionIDs(ctx, sql.NullString{String: dbSession.ID, Valid: true})
 	if err != nil {
 		return fmt.Errorf("listing child sessions: %w", err)
 	}
-	for len(queue) > 0 {
-		level := make([]db.Session, 0, len(queue))
-		for _, child := range queue {
-			if !visited[child.ID] {
-				visited[child.ID] = true
-				level = append(level, child)
-			}
+	// Deepest first, then the parent, so a listener that reacts to a
+	// child's removal never sees it hanging off a parent that is already
+	// gone. The visited set guards against a parent cycle.
+	ids := make([]string, 0, len(descendants)+1)
+	visited := map[string]bool{dbSession.ID: true}
+	for _, childID := range descendants {
+		if !visited[childID] {
+			visited[childID] = true
+			ids = append(ids, childID)
 		}
-		if len(level) == 0 {
-			break
+	}
+	ids = append(ids, dbSession.ID)
+	// Snapshot every session before the rows go, so each removal can be
+	// announced with the session it removed (#418).
+	deleted := make([]Session, 0, len(ids))
+	for _, sessionID := range ids {
+		row, err := qtx.GetSessionByID(ctx, sessionID)
+		if err != nil {
+			return fmt.Errorf("loading session %s: %w", sessionID, err)
 		}
-		levels = append(levels, level)
-		var next []db.Session
-		for _, child := range level {
-			kids, err := qtx.ListChildSessions(ctx, sql.NullString{String: child.ID, Valid: true})
-			if err != nil {
-				return fmt.Errorf("listing child sessions: %w", err)
-			}
-			next = append(next, kids...)
-		}
-		queue = next
+		deleted = append(deleted, s.fromDBItem(row))
 	}
 
-	// Deepest level first, then the parent; a failure anywhere rolls
-	// back the whole transaction, so no half-deleted tree survives
-	// (#418).
-	for i := len(levels) - 1; i >= 0; i-- {
-		for _, child := range levels[i] {
-			if err := s.deleteSessionRows(ctx, qtx, child.ID); err != nil {
-				return err
-			}
+	for _, sessionID := range ids {
+		if err = qtx.DeleteSessionMessages(ctx, sessionID); err != nil {
+			return fmt.Errorf("deleting session messages: %w", err)
 		}
-	}
-	if err := s.deleteSessionRows(ctx, qtx, dbSession.ID); err != nil {
-		return err
+		if err = qtx.DeleteSessionFiles(ctx, sessionID); err != nil {
+			return fmt.Errorf("deleting session files: %w", err)
+		}
+		if err = qtx.DeleteSession(ctx, sessionID); err != nil {
+			return fmt.Errorf("deleting session: %w", err)
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return fmt.Errorf("committing transaction: %w", err)
 	}
 
-	deleted := make([]Session, 0, len(visited))
-	for i := len(levels) - 1; i >= 0; i-- {
-		for _, child := range levels[i] {
-			deleted = append(deleted, s.fromDBItem(child))
-		}
-	}
-	deleted = append(deleted, s.fromDBItem(dbSession))
 	for _, session := range deleted {
 		s.clearEstimatedUsageState(session.ID)
+	}
+	// Every removed session is announced, children before the parent:
+	// a dispatched agent's own listeners learn their session is gone
+	// rather than discovering it on the next lookup (#418).
+	for _, session := range deleted {
 		s.Publish(pubsub.DeletedEvent, session)
 	}
 	event.SessionDeleted()
-	return nil
-}
-
-// deleteSessionRows removes one session's messages, files and row; every
-// session in a cascading Delete (#418) goes through the same three
-// statements.
-func (s *service) deleteSessionRows(ctx context.Context, q *db.Queries, sessionID string) error {
-	if err := q.DeleteSessionMessages(ctx, sessionID); err != nil {
-		return fmt.Errorf("deleting session messages: %w", err)
-	}
-	if err := q.DeleteSessionFiles(ctx, sessionID); err != nil {
-		return fmt.Errorf("deleting session files: %w", err)
-	}
-	if err := q.DeleteSession(ctx, sessionID); err != nil {
-		return fmt.Errorf("deleting session: %w", err)
-	}
 	return nil
 }
 
@@ -291,10 +266,6 @@ func (s *service) Save(ctx context.Context, session Session) (Session, error) {
 		Todos: sql.NullString{
 			String: todosJSON,
 			Valid:  todosJSON != "",
-		},
-		Channel: sql.NullString{
-			String: session.Channel,
-			Valid:  session.Channel != "",
 		},
 	})
 	if err != nil {
@@ -341,37 +312,6 @@ func (s *service) UpdateTitleAndUsage(ctx context.Context, sessionID, title stri
 	return nil
 }
 
-// AddCost atomically adds delta to the session's cost. Only the cost column
-// is written, so a parent's own full-row saves during its turn cannot
-// clobber the increment.
-func (s *service) AddCost(ctx context.Context, sessionID string, delta float64) error {
-	if err := s.q.AddSessionCost(ctx, db.AddSessionCostParams{
-		Cost: delta,
-		ID:   sessionID,
-	}); err != nil {
-		return err
-	}
-	s.publishSessionUpdate(ctx, sessionID)
-	return nil
-}
-
-// AddSessionUsage atomically adds a dispatched agent's usage — token
-// totals and cost — to the session. Only the usage columns are written,
-// so a parent's own full-row saves during its turn cannot clobber the
-// increment (#364).
-func (s *service) AddSessionUsage(ctx context.Context, sessionID string, promptTokens, completionTokens int64, cost float64) error {
-	if err := s.q.AddSessionUsage(ctx, db.AddSessionUsageParams{
-		PromptTokens:     promptTokens,
-		CompletionTokens: completionTokens,
-		Cost:             cost,
-		ID:               sessionID,
-	}); err != nil {
-		return err
-	}
-	s.publishSessionUpdate(ctx, sessionID)
-	return nil
-}
-
 // Rename updates only the title of a session without touching updated_at or
 // usage fields.
 func (s *service) Rename(ctx context.Context, id string, title string) error {
@@ -387,37 +327,6 @@ func (s *service) Rename(ctx context.Context, id string, title string) error {
 
 func (s *service) List(ctx context.Context) ([]Session, error) {
 	dbSessions, err := s.q.ListSessions(ctx)
-	if err != nil {
-		return nil, err
-	}
-	sessions := make([]Session, len(dbSessions))
-	for i, dbSession := range dbSessions {
-		sessions[i] = s.fromDBItem(dbSession)
-		s.applyEstimatedUsageState(&sessions[i])
-	}
-	return sessions, nil
-}
-
-func (s *service) ListChildren(ctx context.Context, parentID string) ([]Session, error) {
-	dbSessions, err := s.q.ListChildSessions(ctx, sql.NullString{
-		String: parentID,
-		Valid:  parentID != "",
-	})
-	if err != nil {
-		return nil, err
-	}
-	sessions := make([]Session, len(dbSessions))
-	for i, dbSession := range dbSessions {
-		sessions[i] = s.fromDBItem(dbSession)
-		s.applyEstimatedUsageState(&sessions[i])
-	}
-	return sessions, nil
-}
-
-// ListAllChildren lists every child session of every parent in one
-// grouped query (#408) instead of one query per parent.
-func (s *service) ListAllChildren(ctx context.Context) ([]Session, error) {
-	dbSessions, err := s.q.ListAllChildSessions(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -507,7 +416,7 @@ func unmarshalTodos(data string) ([]Todo, error) {
 
 // MCPDisabledServers returns the MCP servers disabled for this
 // repository. The database is scoped to the project, so the override set
-// is shared by every session in the repository, including sub-agent
+// is shared by every session in the repository, including subagent
 // sessions. New repositories start empty and follow the config.
 func (s *service) MCPDisabledServers(ctx context.Context) ([]string, error) {
 	return s.q.ListMCPDisabledServers(ctx)
@@ -554,6 +463,39 @@ func HasMCPOverride(ctx context.Context, s Service, name string) (bool, error) {
 	return slices.Contains(disabled, name) || slices.Contains(enabled, name), nil
 }
 
+// SkillsDisabled returns the skills disabled for this repository.
+// Same semantics as MCPDisabledServers: project-scoped, shared by every
+// session in the repository.
+func (s *service) SkillsDisabled(ctx context.Context) ([]string, error) {
+	return s.q.ListSkillsDisabled(ctx)
+}
+
+// SetSkillDisabled adds or removes a repository-scoped skill override.
+// Enabling a config-disabled skill records an enabled override so it
+// stays enabled across restarts. Enabling a skill the config does not
+// disable records none, so a later config disable still applies here.
+func (s *service) SetSkillDisabled(ctx context.Context, name string, disabled, configDisabled bool) error {
+	var err error
+	if disabled {
+		err = s.q.InsertSkillsDisabled(ctx, name)
+	} else {
+		err = s.q.DeleteSkillsDisabled(ctx, name)
+	}
+	if err != nil {
+		return err
+	}
+	if !disabled && configDisabled {
+		return s.q.InsertSkillsEnabled(ctx, name)
+	}
+	return s.q.DeleteSkillsEnabled(ctx, name)
+}
+
+// SkillsEnabled returns the skills with a repository-scoped enabled
+// override: config-disabled skills the user enabled for this repository.
+func (s *service) SkillsEnabled(ctx context.Context) ([]string, error) {
+	return s.q.ListSkillsEnabled(ctx)
+}
+
 func NewService(q *db.Queries, conn *sql.DB) Service {
 	broker := pubsub.NewBroker[Session]()
 	return &service{
@@ -582,4 +524,63 @@ func (s *service) ParseAgentToolSessionID(sessionID string) (messageID string, t
 func (s *service) IsAgentToolSession(sessionID string) bool {
 	_, _, ok := s.ParseAgentToolSessionID(sessionID)
 	return ok
+}
+
+func (s *service) ListChildren(ctx context.Context, parentID string) ([]Session, error) {
+	dbSessions, err := s.q.ListChildSessions(ctx, sql.NullString{
+		String: parentID,
+		Valid:  parentID != "",
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.fromDBItems(dbSessions), nil
+}
+
+func (s *service) ListAllChildren(ctx context.Context) ([]Session, error) {
+	dbSessions, err := s.q.ListAllChildSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.fromDBItems(dbSessions), nil
+}
+
+func (s *service) fromDBItems(dbSessions []db.Session) []Session {
+	sessions := make([]Session, len(dbSessions))
+	for i, dbSession := range dbSessions {
+		sessions[i] = s.fromDBItem(dbSession)
+		s.applyEstimatedUsageState(&sessions[i])
+	}
+	return sessions
+}
+
+// AddCost atomically adds delta to the session's cost. Only the cost column
+// is written, so a parent's own full-row saves during its turn cannot
+// clobber the increment.
+func (s *service) AddCost(ctx context.Context, sessionID string, delta float64) error {
+	if err := s.q.AddSessionCost(ctx, db.AddSessionCostParams{
+		Cost: delta,
+		ID:   sessionID,
+	}); err != nil {
+		return err
+	}
+	s.publishSessionUpdate(ctx, sessionID)
+	return nil
+}
+
+// AddSessionUsage atomically adds a dispatched agent's usage, token
+// totals and cost, to the session. Only the usage columns are written,
+// so a parent's own full-row saves during its turn cannot clobber the
+// increment (#364).
+func (s *service) AddSessionUsage(ctx context.Context, sessionID string, promptTokens, completionTokens int64, cost float64) error {
+	if err := s.q.AddSessionUsage(ctx, db.AddSessionUsageParams{
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		Cost:             cost,
+		ID:               sessionID,
+	}); err != nil {
+		return err
+	}
+	s.publishSessionUpdate(ctx, sessionID)
+	return nil
 }

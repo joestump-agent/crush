@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/agent/notify"
+	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/app"
 	"github.com/charmbracelet/crush/internal/message"
@@ -152,6 +153,19 @@ func TestRunCompleteToProto_RoundTrip(t *testing.T) {
 	require.False(t, decoded.Payload.Cancelled)
 }
 
+func TestReauthenticateEventIncludesProvider(t *testing.T) {
+	t.Parallel()
+
+	env := wrapEvent(pubsub.Event[notify.Notification]{
+		Type:    pubsub.CreatedEvent,
+		Payload: notify.Notification{Type: notify.TypeReAuthenticate, ProviderID: "example"},
+	})
+	require.NotNil(t, env)
+	var event pubsub.Event[proto.AgentEvent]
+	require.NoError(t, json.Unmarshal(env.Payload, &event))
+	require.Equal(t, "example", event.Payload.ProviderID)
+}
+
 // TestAgentErrorToProto_PreservesRunID verifies that an async agent
 // error notification carries its originating RunID (and SessionID)
 // through the SSE envelope. Without these correlators, `crush run`
@@ -236,6 +250,50 @@ func TestUpdateAvailableMsgToProto_RoundTrip(t *testing.T) {
 	require.False(t, decoded.Payload.IsDevelopment)
 }
 
+// TestHostThemeEvent_RoundTrip verifies that a host theme event survives
+// the SSE envelope with the double-nested wire shape hosts and TUIs decode:
+// {"type":"host_theme","payload":{"type":"updated","payload":{...}}}.
+func TestHostThemeEvent_RoundTrip(t *testing.T) {
+	t.Parallel()
+
+	src := pubsub.Event[proto.HostThemeState]{
+		Type: pubsub.UpdatedEvent,
+		Payload: proto.HostThemeState{
+			WorkspaceID: "w1",
+			Theme: &proto.HostTheme{
+				Name:        "charmtone-dark",
+				Source:      "superjoy",
+				Palette:     map[string]string{"primary": "#6B50FF"},
+				Syntax:      map[string]string{"keyword": "#00A4FF"},
+				Transparent: new(true),
+			},
+		},
+	}
+
+	env := wrapEvent(src)
+	require.NotNil(t, env)
+	require.Equal(t, pubsub.PayloadTypeHostTheme, env.Type)
+	require.Equal(t, "host_theme", env.Type)
+
+	var decoded pubsub.Event[proto.HostThemeState]
+	require.NoError(t, json.Unmarshal(env.Payload, &decoded))
+	require.Equal(t, pubsub.UpdatedEvent, decoded.Type)
+	require.Equal(t, "w1", decoded.Payload.WorkspaceID)
+	require.True(t, src.Payload.Theme.Equal(decoded.Payload.Theme))
+
+	// A clear is a deleted event whose theme is null.
+	env = wrapEvent(pubsub.Event[proto.HostThemeState]{
+		Type:    pubsub.DeletedEvent,
+		Payload: proto.HostThemeState{WorkspaceID: "w1"},
+	})
+	require.NotNil(t, env)
+	data, err := json.Marshal(env)
+	require.NoError(t, err)
+	require.JSONEq(t,
+		`{"type":"host_theme","payload":{"type":"deleted","payload":{"workspace_id":"w1","theme":null}}}`,
+		string(data))
+}
+
 // TestMCPChannelMessageWrappedAsChannelEvent verifies that an
 // EventChannelMessage is wrapped as an SSE mcp_event carrying the rendered
 // channel body (fork: server-side channel routing). Upstream drops these
@@ -254,56 +312,13 @@ func TestMCPChannelMessageWrappedAsChannelEvent(t *testing.T) {
 	}
 
 	env := wrapEvent(src)
-	require.NotNil(t, env, "EventChannelMessage must be forwarded as an SSE event (fork: channel routing)")
+	require.NotNil(t, env, "EventChannelMessage must be forwarded as an SSE event")
 	require.Equal(t, pubsub.PayloadTypeMCPEvent, env.Type)
 	var pe pubsub.Event[proto.MCPEvent]
 	require.NoError(t, json.Unmarshal(env.Payload, &pe))
 	require.Equal(t, proto.MCPEventChannelMessage, pe.Payload.Type)
 	require.Equal(t, `<channel source="webhook">build failed</channel>`, pe.Payload.ChannelMessage)
 }
-
-// TestMCPUnknownEventTypeNotMappedToStateChange verifies that any
-// unrecognized MCP event type is not silently coerced to state_changed —
-// the mapping must return ok=false so wrapEvent can drop it instead of
-// fabricating a state change.
-func TestMCPUnknownEventTypeNotMappedToStateChange(t *testing.T) {
-	t.Parallel()
-
-	// Use a value well outside the known range.
-	unknown := mcp.EventType(99)
-	pt := mcpEventTypeToProto(unknown)
-	require.Equal(t, proto.MCPEventType(""), pt,
-		"unknown MCP event types must map to empty proto type, not state_changed")
-}
-
-// TestMessageToProtoPrismModel ensures the Prism-routed model fields survive
-// the conversion to proto. Without them the client TUI cannot show which
-// model actually served each turn on Hyper's model router.
-func TestMessageToProtoPrismModel(t *testing.T) {
-	t.Parallel()
-
-	src := message.Message{
-		ID:             "m1",
-		Role:           message.Assistant,
-		Model:          "prism-model",
-		Provider:       "hyper",
-		PrismModelID:   "prism-42",
-		PrismModelName: "GLM 5.3",
-
-		PrismHypercreditSavings: ptrFloat(1.5),
-		PrismDollarSavings:      ptrFloat(0.002),
-	}
-
-	got := messageToProto(src)
-	require.Equal(t, "prism-42", got.PrismModelID)
-	require.Equal(t, "GLM 5.3", got.PrismModelName)
-	require.NotNil(t, got.PrismHypercreditSavings)
-	require.Equal(t, 1.5, *got.PrismHypercreditSavings)
-	require.NotNil(t, got.PrismDollarSavings)
-	require.Equal(t, 0.002, *got.PrismDollarSavings)
-}
-
-func ptrFloat(v float64) *float64 { return &v }
 
 // TestMCPStateChangedEventForwardsCounts verifies that the SSE envelope
 // carries prompt and resource counts, not only tool counts. The client TUI
@@ -338,4 +353,74 @@ func TestMCPStateChangedEventForwardsCounts(t *testing.T) {
 	require.Equal(t, 4, decoded.Payload.ToolCount)
 	require.Equal(t, 2, decoded.Payload.PromptCount)
 	require.Equal(t, 3, decoded.Payload.ResourceCount)
+}
+
+// TestMCPUnknownEventTypeNotMappedToStateChange verifies that any
+// unrecognized MCP event type is not silently coerced to state_changed —
+// the mapping must return ok=false so wrapEvent can drop it instead of
+// fabricating a state change.
+func TestMCPUnknownEventTypeNotMappedToStateChange(t *testing.T) {
+	t.Parallel()
+
+	// Use a value well outside the known range.
+	unknown := mcp.EventType(99)
+	pt := mcpEventTypeToProto(unknown)
+	require.Equal(t, proto.MCPEventType(""), pt,
+		"unknown MCP event types must map to empty proto type, not state_changed")
+}
+
+// TestMessageToProtoPrismModel ensures the Prism-routed model fields survive
+// the conversion to proto. Without them the client TUI cannot show which
+// model actually served each turn on Hyper's model router.
+func TestMessageToProtoPrismModel(t *testing.T) {
+	t.Parallel()
+
+	src := message.Message{
+		ID:                   "m1",
+		Role:                 message.Assistant,
+		Model:                "prism-model",
+		Provider:             "hyper",
+		PrismModelID:         "prism-42",
+		PrismModelName:       "GLM 5.3",
+		PrismModelEffortID:   "high",
+		PrismModelEffortName: "High",
+
+		PrismHypercreditSavings: ptrFloat(1.5),
+		PrismDollarSavings:      ptrFloat(0.002),
+	}
+
+	got := messageToProto(src)
+	require.Equal(t, "prism-42", got.PrismModelID)
+	require.Equal(t, "GLM 5.3", got.PrismModelName)
+	require.Equal(t, "high", got.PrismModelEffortID)
+	require.Equal(t, "High", got.PrismModelEffortName)
+	require.NotNil(t, got.PrismHypercreditSavings)
+	require.Equal(t, 1.5, *got.PrismHypercreditSavings)
+	require.NotNil(t, got.PrismDollarSavings)
+	require.Equal(t, 0.002, *got.PrismDollarSavings)
+}
+
+func ptrFloat(v float64) *float64 { return &v }
+
+func TestToolProgressToProto_RoundTrip(t *testing.T) {
+	t.Parallel()
+
+	src := pubsub.Event[tools.ToolProgress]{
+		Type: pubsub.UpdatedEvent,
+		Payload: tools.ToolProgress{
+			SessionID:  "s1",
+			ToolCallID: "call-1",
+			ShellID:    "001",
+			Output:     "line 1\nline 2",
+		},
+	}
+
+	env := wrapEvent(src)
+	require.NotNil(t, env)
+	require.Equal(t, pubsub.PayloadTypeToolProgress, env.Type)
+
+	var decoded pubsub.Event[proto.ToolProgress]
+	require.NoError(t, json.Unmarshal(env.Payload, &decoded))
+	require.Equal(t, pubsub.UpdatedEvent, decoded.Type)
+	require.Equal(t, proto.ToolProgress(src.Payload), decoded.Payload)
 }

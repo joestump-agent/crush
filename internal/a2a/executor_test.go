@@ -26,6 +26,7 @@ import (
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/permission/testutil"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
 )
@@ -960,7 +961,8 @@ func TestMessageText(t *testing.T) {
 		},
 		{
 			"multiple parts joined by newline",
-			a2aspec.NewMessage(a2aspec.MessageRoleUser,
+			a2aspec.NewMessage(
+				a2aspec.MessageRoleUser,
 				a2aspec.NewTextPart("line one"),
 				a2aspec.NewTextPart("line two"),
 			),
@@ -977,7 +979,8 @@ func TestMessageText(t *testing.T) {
 			// Non-text parts are ignored without leaving stray
 			// separators between the surviving text parts.
 			"non-text parts ignored",
-			a2aspec.NewMessage(a2aspec.MessageRoleUser,
+			a2aspec.NewMessage(
+				a2aspec.MessageRoleUser,
 				a2aspec.NewTextPart("a"),
 				a2aspec.NewDataPart(map[string]any{"k": "v"}),
 				a2aspec.NewRawPart([]byte("zz")),
@@ -1571,7 +1574,8 @@ func TestExecuteCancelWhileParked(t *testing.T) {
 	require.Contains(t, resp.Content, context.Canceled.Error())
 
 	late := collect(t, exec.Execute(t.Context(), parkedTaskCtx(
-		a2aspec.NewMessage(a2aspec.MessageRoleUser, a2aspec.NewTextPart("postgres")))))
+		a2aspec.NewMessage(a2aspec.MessageRoleUser, a2aspec.NewTextPart("postgres")),
+	)))
 	require.Equal(t, []a2aspec.TaskState{a2aspec.TaskStateRejected}, states(t, late))
 }
 
@@ -1754,7 +1758,7 @@ func (r *requestingRunner) Run(ctx context.Context, _ agent.SessionAgentCall) (*
 // newRequestingExecutor binds a requesting runner and a real permission
 // service that prompts (no yolo, no allowlist) to the test context.
 func newRequestingExecutor(t *testing.T, calls ...string) (*requestingRunner, *Executor) {
-	svc := permission.NewPermissionService(t.TempDir(), false, nil)
+	svc := testutil.NewSkipService(t.TempDir(), false, nil)
 	runner := newRequestingRunner(svc, calls...)
 	return runner, newBoundExecutor(runner, WithPermissions(svc))
 }
@@ -1923,7 +1927,7 @@ func (d *denyRecorder) deniedIDs() []string {
 func TestExecuteCancelWhileParkedOnPermission(t *testing.T) {
 	t.Parallel()
 
-	svc := permission.NewPermissionService(t.TempDir(), false, nil)
+	svc := testutil.NewSkipService(t.TempDir(), false, nil)
 	runner := newRequestingRunner(svc, "make test")
 	recorder := &denyRecorder{PermissionSource: svc}
 	exec := newBoundExecutor(runner, WithPermissions(recorder))

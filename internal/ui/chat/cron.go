@@ -157,7 +157,8 @@ func (c *CronToolRenderContext) headerParams(opts *ToolRenderOpts, tasks []sched
 
 		toolParams := []string{schedule}
 		if len(tasks) > 0 {
-			toolParams = append(toolParams,
+			toolParams = append(
+				toolParams,
 				"next", formatCronTime(tasks[0].NextRunAt, now),
 				"id", tasks[0].ID,
 			)
@@ -283,7 +284,8 @@ func cronTaskLines(sty *styles.Styles, task scheduler.Task, width, scheduleWidth
 		schedule += strings.Repeat(" ", pad)
 	}
 
-	row := fmt.Sprintf("%s %s  %s  %s",
+	row := fmt.Sprintf(
+		"%s %s  %s  %s",
 		icon,
 		sty.Tool.CronTaskID.Render(task.ID),
 		sty.Tool.CronSchedule.Render(schedule),

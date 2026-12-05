@@ -326,7 +326,7 @@ func TestApplyAndDismissPermissionDenied(t *testing.T) {
 	c, _ := newInjectionEnv(t, agent)
 	// The parent service starts in prompting mode; the test plays the
 	// human and denies every request.
-	c.permissions = permission.NewPermissionService(c.cfg.WorkingDir(), false, nil)
+	c.permissions = newTestPermissionService(c.cfg.WorkingDir(), false, nil)
 	tool := c.dispatchTool()
 	handle := decodeDispatchHandle(t, runDispatchToolCall(t, tool, DispatchAgentParams{Prompt: "fix the bug", Branch: "main"}))
 	agent.waitRunning(t)

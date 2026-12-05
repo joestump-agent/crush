@@ -32,7 +32,7 @@ import (
 // which session the binding targeted. Unimplemented methods panic through
 // the embedded interface, like the other model-test workspaces.
 type cancelDispatchWorkspace struct {
-	slashCommandWorkspace
+	*slashCommandWorkspace
 
 	cancelCalls []string
 	cancelErr   error

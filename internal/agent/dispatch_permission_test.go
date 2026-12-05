@@ -48,7 +48,7 @@ func TestAnswerDispatchPermission(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			parent := permission.NewPermissionService(t.TempDir(), false, nil)
+			parent := newTestPermissionService(t.TempDir(), false, nil)
 			c := &coordinator{permissions: parent}
 			requests := parent.Subscribe(t.Context())
 
@@ -82,7 +82,7 @@ func TestAnswerDispatchPermission(t *testing.T) {
 
 	t.Run("a kill ends the wait with its reason", func(t *testing.T) {
 		t.Parallel()
-		parent := permission.NewPermissionService(t.TempDir(), false, nil)
+		parent := newTestPermissionService(t.TempDir(), false, nil)
 		c := &coordinator{permissions: parent}
 		requests := parent.Subscribe(t.Context())
 		kill := &dispatchKill{}
@@ -116,7 +116,7 @@ func TestLabelDispatchPermission(t *testing.T) {
 // dispatch afterwards (#353).
 func TestAnswerDispatchPermissionKillWhileParentDialogOpen(t *testing.T) {
 	t.Parallel()
-	parent := permission.NewPermissionService(t.TempDir(), false, nil)
+	parent := newTestPermissionService(t.TempDir(), false, nil)
 	c := &coordinator{permissions: parent}
 	requests := parent.Subscribe(t.Context())
 

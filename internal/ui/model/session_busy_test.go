@@ -5,6 +5,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/crush/internal/history"
+	"github.com/charmbracelet/crush/internal/oauth"
+	"github.com/charmbracelet/crush/internal/proto"
+	"github.com/charmbracelet/crush/internal/question"
+	"github.com/charmbracelet/crush/internal/scheduler"
+	"github.com/charmbracelet/crush/internal/skills"
+
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/ui/textarea"
 	"github.com/charmbracelet/x/ansi"
@@ -16,8 +23,8 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
-	"github.com/charmbracelet/crush/internal/scheduler"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/common"
@@ -32,12 +39,9 @@ import (
 type countingWorkspace struct {
 	workspace.Workspace
 
-	ready     bool
-	agentBusy bool
-	// sessionBusy is the value AgentIsSessionBusy reports (fork: session-
-	// scoped busy).
-	sessionBusy    bool
-	yolo           bool
+	ready          bool
+	agentBusy      bool
+	permMode       permission.PermissionMode
 	queued         []string
 	model          workspace.AgentModel
 	lspStates      map[string]workspace.LSPClientInfo
@@ -45,43 +49,28 @@ type countingWorkspace struct {
 	mcpStates      map[string]mcp.ClientInfo
 	mcpPendingAuth []mcp.PendingAuthServer
 
-	readyCalls     int
-	agentBusyCalls int
-	// sessionBusyCalls records each session ID AgentIsSessionBusy was probed
-	// with, in order (fork: session-scoped busy).
-	sessionBusyCalls []string
-	queuedCalls      int
-	queueListCalls   int
-	permCalls        int
-	permSetCalls     int
-	clearQueueCalls  int
-	cancelCalls      int
-	modelCalls       int
-	lspStateCalls    int
-	lspDiagCalls     int
-	mcpStateCalls    int
-	mcpPendingCalls  int
-
-	// sessions / childSessions serve the sessions picker; the child-fetch
-	// counters pin that Update performs no child fetch and that the
-	// picker's command fetches the whole tree exactly once (#409).
-	sessions          []session.Session
-	childSessions     []session.Session
-	allChildErr       error
-	listChildCalls    int
-	listAllChildCalls int
+	readyCalls      int
+	agentBusyCalls  int
+	queuedCalls     int
+	queueListCalls  int
+	permCalls       int
+	permSetCalls    int
+	clearQueueCalls int
+	cancelCalls     int
+	modelCalls      int
+	lspStateCalls   int
+	lspDiagCalls    int
+	mcpStateCalls   int
+	mcpPendingCalls int
 }
 
 func (w *countingWorkspace) AgentIsReady() bool { w.readyCalls++; return w.ready }
 func (w *countingWorkspace) AgentIsBusy() bool  { w.agentBusyCalls++; return w.agentBusy }
 
-// AgentIsSessionBusy records the session ID it was probed with so a test can
-// assert the busy refresh was scoped to the current session (fork: session-
-// scoped busy).
-func (w *countingWorkspace) AgentIsSessionBusy(sessionID string) bool {
-	w.sessionBusyCalls = append(w.sessionBusyCalls, sessionID)
-	return w.sessionBusy
-}
+// AgentIsSessionBusy answers for the single session these tests use, and is
+// deliberately uncounted: it is asked once on session load rather than on
+// the per-keystroke paths whose probe counts the other stubs pin.
+func (w *countingWorkspace) AgentIsSessionBusy(string) bool { return w.agentBusy }
 
 func (w *countingWorkspace) AgentReadyErr() error {
 	w.readyCalls++
@@ -96,26 +85,35 @@ func (w *countingWorkspace) AgentQueuedPrompts(string) int {
 	return len(w.queued)
 }
 
+func (w *countingWorkspace) AgentRunningBackgroundJobs(string) int { return 0 }
+
 func (w *countingWorkspace) AgentQueuedPromptsList(string) []string {
 	w.queueListCalls++
 	return w.queued
 }
 
-func (w *countingWorkspace) PermissionSkipRequests() bool { w.permCalls++; return w.yolo }
+func (w *countingWorkspace) PermissionMode() permission.PermissionMode {
+	w.permCalls++
+	return w.permMode
+}
 
-func (w *countingWorkspace) PermissionSetSkipRequests(skip bool) {
+func (w *countingWorkspace) PermissionSetMode(mode permission.PermissionMode) {
 	w.permSetCalls++
-	w.yolo = skip
+	w.permMode = mode
 }
 
 func (w *countingWorkspace) AgentClearQueue(string) { w.clearQueueCalls++; w.queued = nil }
 func (w *countingWorkspace) AgentCancel(string)     { w.cancelCalls++ }
 
-func (w *countingWorkspace) AgentListCronTasks(string) []scheduler.Task { return nil }
-
 func (w *countingWorkspace) AgentModel() workspace.AgentModel {
 	w.modelCalls++
 	return w.model
+}
+
+// AgentSessionStatus reports the default model, as for a session not yet
+// pinned.
+func (w *countingWorkspace) AgentSessionStatus(string) (bool, workspace.AgentModel) {
+	return w.agentBusy, w.AgentModel()
 }
 
 func (w *countingWorkspace) LSPGetStates() map[string]workspace.LSPClientInfo {
@@ -160,32 +158,6 @@ func (w *countingWorkspace) ListUserMessages(context.Context, string) ([]message
 	return nil, nil
 }
 
-// ListSessions and the child-fetch probes serve the sessions picker.
-func (w *countingWorkspace) ListSessions(context.Context) ([]session.Session, error) {
-	return w.sessions, nil
-}
-
-func (w *countingWorkspace) ListChildSessions(context.Context, string) ([]session.Session, error) {
-	w.listChildCalls++
-	return nil, nil
-}
-
-func (w *countingWorkspace) ListAllChildSessions(context.Context) ([]session.Session, error) {
-	w.listAllChildCalls++
-	return w.childSessions, w.allChildErr
-}
-
-// ParseAgentToolSessionID mirrors the real rule: agent-tool task session
-// IDs carry the "messageID$$toolCallID" shape.
-func (w *countingWorkspace) ParseAgentToolSessionID(sessionID string) (string, string, bool) {
-	for i := 0; i+1 < len(sessionID); i++ {
-		if sessionID[i] == '$' && sessionID[i+1] == '$' {
-			return sessionID[:i], sessionID[i+2:], true
-		}
-	}
-	return "", "", false
-}
-
 func (w *countingWorkspace) WorkingDir() string { return "" }
 
 func (w *countingWorkspace) LSPStart(context.Context, string) {}
@@ -212,7 +184,7 @@ func (w *countingWorkspace) resetCounters() {
 
 // newBusyUI builds a UI wired to the stub workspace with an active session
 // "s1", enough state for Update to run end to end.
-func newBusyUI(ws *countingWorkspace) *UI {
+func newBusyUI(ws workspace.Workspace) *UI {
 	com := common.DefaultCommon(ws)
 	return &UI{
 		com:         com,
@@ -246,13 +218,10 @@ func pinTTLs(t *testing.T) {
 }
 
 // warmCaches marks all memoized workspace state fresh so only explicit
-// invalidation (not startup staleness) can trigger refresh dispatches. It
-// warms the session-scoped busy cache too, since the TTL backstop treats an
-// unwarmed sessionBusyCache as stale (fork: session-scoped busy).
+// invalidation (not startup staleness) can trigger refresh dispatches.
 func warmCaches(m *UI, busy bool) {
 	m.agentBusyCache.set(busy)
-	m.sessionBusyCache.setForSession(busy, m.currentSessionID())
-	m.yoloCache.set(false)
+	m.permModeCache.set(permission.PermissionModeNormal)
 	m.agentReady = true
 	m.promptQueueCheckedAt = time.Now()
 	m.lspCheckedAt = time.Now()
@@ -314,7 +283,7 @@ func TestReadsNeverProbeWorkspace(t *testing.T) {
 
 	for range 10 {
 		m.isAgentBusy()
-		m.yoloModeCached()
+		m.permModeCached()
 	}
 	require.Zero(t, ws.syncProbes(), "cache reads must never probe the workspace")
 }
@@ -366,7 +335,7 @@ func TestMessageCreatedEventRefreshesBusyAndQueue(t *testing.T) {
 
 	runCmds(m, cmd)
 	require.True(t, m.isAgentBusy(), "refreshed busy state must land in the cache")
-	require.Equal(t, 1, m.promptQueue, "refreshed queue count must land in the cache")
+	require.Equal(t, 1, m.promptQueue.Shown(), "refreshed queue count must land in the cache")
 	require.False(t, m.busyFetchInFlight)
 	require.False(t, m.promptQueueInFlight)
 }
@@ -409,69 +378,68 @@ func TestSessionSwitchRefreshesQueueAndBusy(t *testing.T) {
 	ws := &countingWorkspace{ready: true, queued: []string{"a", "b"}}
 	m := newBusyUI(ws)
 	warmCaches(m, true)
-	m.promptQueue = 5 // stale queue pill from the previous session
-	m.promptQueueItems = []string{"x", "y", "z", "w", "v"}
+	m.promptQueue.SetFetched([]string{"x", "y", "z", "w", "v"}) // stale queue pill from the previous session
 	ws.resetCounters()
 
 	_, cmd := m.Update(loadSessionMsg{session: &session.Session{ID: "s2"}})
-	require.Zero(t, m.promptQueue, "switching sessions must drop the old session's queue pill")
+	require.Zero(t, m.promptQueue.Shown(), "switching sessions must drop the old session's queue pill")
 	require.True(t, m.promptQueueInFlight, "session switch must schedule a queue refresh")
 	require.True(t, m.busyFetchInFlight, "session switch must schedule a busy refresh")
 
 	runCmds(m, cmd)
-	require.Equal(t, 2, m.promptQueue, "the new session's queue must be fetched")
-	require.Equal(t, []string{"a", "b"}, m.promptQueueItems)
+	require.Equal(t, 2, m.promptQueue.Shown(), "the new session's queue must be fetched")
+	require.Equal(t, []string{"a", "b"}, m.promptQueue.Items())
 }
 
-// TestToggleYoloWritesThroughCache: both yolo toggle paths share
-// toggleYoloMode, which must write the known new value through the cache —
+// TestToggleYoloWritesThroughCache: both permission-mode toggle paths share
+// toggleMode, which must write the known new value through the cache —
 // no invalidation, no re-probe.
 func TestToggleYoloWritesThroughCache(t *testing.T) {
 	pinTTLs(t)
 
-	ws := &countingWorkspace{ready: true, yolo: false}
+	ws := &countingWorkspace{ready: true, permMode: permission.PermissionModeNormal}
 	m := newBusyUI(ws)
 
-	got := m.toggleYoloMode()
+	got := m.toggleMode(permission.PermissionModeYolo)
 	require.True(t, got)
 	require.Equal(t, 1, ws.permSetCalls)
 	readsAfterToggle := ws.permCalls
 	require.Equal(t, 1, readsAfterToggle, "toggle reads the authoritative value exactly once")
 
-	require.True(t, m.yoloModeCached(), "the new value must be served from the cache")
-	require.True(t, m.yoloCache.fresh(busyCacheTTL), "write-through must stamp the cache fresh")
-	m.yoloModeCached()
+	require.Equal(t, permission.PermissionModeYolo, m.permModeCached(), "the new value must be served from the cache")
+	require.True(t, m.permModeCache.fresh(busyCacheTTL), "write-through must stamp the cache fresh")
+	m.permModeCached()
 	require.Equal(t, readsAfterToggle, ws.permCalls, "reads after the toggle must not re-probe")
 
-	got = m.toggleYoloMode()
+	got = m.toggleMode(permission.PermissionModeYolo)
 	require.False(t, got)
-	require.False(t, m.yoloModeCached())
+	require.Equal(t, permission.PermissionModeNormal, m.permModeCached())
 }
 
 // TestLocalYoloToggleSupersedesInFlightProbe pins the generation bump in
-// toggleYoloMode: a busy/yolo probe dispatched before the toggle carries the
-// old generation. Without advancing busyFetchGen its stale result would land
-// with a still-matching generation and clobber the just-toggled value.
+// toggleMode: a busy/permission probe dispatched before the toggle carries
+// the old generation. Without advancing busyFetchGen its stale result would
+// land with a still-matching generation and clobber the just-toggled value.
 func TestLocalYoloToggleSupersedesInFlightProbe(t *testing.T) {
 	pinTTLs(t)
 
-	ws := &countingWorkspace{ready: true, yolo: false}
+	ws := &countingWorkspace{ready: true, permMode: permission.PermissionModeNormal}
 	m := newBusyUI(ws)
 	warmCaches(m, false)
 
-	// A busy/yolo probe carrying the pre-toggle generation is in flight.
+	// A busy/permission probe carrying the pre-toggle generation is in flight.
 	m.busyFetchInFlight = true
 	staleGen := m.busyFetchGen
 
-	require.True(t, m.toggleYoloMode())
+	require.True(t, m.toggleMode(permission.PermissionModeYolo))
 	require.NotEqual(t, staleGen, m.busyFetchGen,
 		"toggle must advance the busy generation to supersede in-flight probes")
-	require.True(t, m.yoloModeCached(), "toggle must write the new value through the cache")
+	require.Equal(t, permission.PermissionModeYolo, m.permModeCached(), "toggle must write the new value through the cache")
 
-	// The stale probe (old generation, old yolo=false) lands.
+	// The stale probe (old generation, old mode=normal) lands.
 	m.busyFetchInFlight = true
-	cmds := m.applyBusyState(busyStateMsg{gen: staleGen, yolo: false})
-	require.True(t, m.yoloModeCached(),
+	cmds := m.applyBusyState(busyStateMsg{gen: staleGen, permMode: permission.PermissionModeNormal})
+	require.Equal(t, permission.PermissionModeYolo, m.permModeCached(),
 		"stale probe must not overwrite the freshly toggled value")
 	require.NotEmpty(t, cmds, "stale probe must re-dispatch an authoritative refresh")
 	require.True(t, m.busyFetchInFlight, "re-dispatched refresh must be in flight")
@@ -496,7 +464,7 @@ func TestSendMessageSetsOptimisticBusy(t *testing.T) {
 
 	// esc right after enter: isAgentBusy gates cancelAgent, first press
 	// arms the double-press cancel.
-	require.Zero(t, m.promptQueue)
+	require.Zero(t, m.promptQueue.Shown())
 	m.cancelAgent()
 	require.True(t, m.isCanceling, "first esc press must arm cancellation")
 
@@ -514,8 +482,7 @@ func TestCancelAgentClearsQueueFromCachedCount(t *testing.T) {
 	ws := &countingWorkspace{ready: true, queued: []string{"a"}}
 	m := newBusyUI(ws)
 	warmCaches(m, true)
-	m.promptQueue = 1
-	m.promptQueueItems = []string{"a"}
+	m.promptQueue.SetFetched([]string{"a"})
 	ws.resetCounters()
 
 	cmd := m.cancelAgent()
@@ -523,8 +490,8 @@ func TestCancelAgentClearsQueueFromCachedCount(t *testing.T) {
 	require.Equal(t, 1, ws.clearQueueCalls, "esc with a queue must clear it")
 	require.Zero(t, ws.queuedCalls, "the decision must use the cached count, not a probe")
 	require.Zero(t, ws.queueListCalls, "the decision must use the cached count, not a probe")
-	require.Zero(t, m.promptQueue, "the cached count must be zeroed immediately")
-	require.Empty(t, m.promptQueueItems)
+	require.Zero(t, m.promptQueue.Shown(), "the cached count must be zeroed immediately")
+	require.Empty(t, m.promptQueue.Items())
 	require.False(t, m.isCanceling, "clearing the queue must not arm cancellation")
 }
 
@@ -587,17 +554,17 @@ func TestSetSessionMessagesGatesAnimationsOnBusy(t *testing.T) {
 	// animation clock so the ghost spinner stays still.
 	cmd := m.setSessionMessages(msgs)
 	require.Nil(t, cmd, "setSessionMessages must not start animations when agent is idle")
-	require.False(t, m.chat.animAllowed, "an idle session reload must freeze the animation clock")
-	require.Nil(t, m.chat.EnsureAnimating(), "a frozen clock must not arm while idle")
-	require.False(t, m.chat.animRunning)
+	require.True(t, m.animClock.frozen, "an idle session reload must freeze the animation clock")
+	require.Nil(t, m.ensureAnimating(), "a frozen clock must not arm while idle")
+	require.False(t, m.animClock.running)
 
 	// When the agent is busy, the clock may run for the same message.
 	warmCaches(m, true)
 	cmd = m.setSessionMessages(msgs)
 	require.Nil(t, cmd, "setSessionMessages must not arm the clock itself")
-	require.True(t, m.chat.animAllowed, "setSessionMessages must allow animations when agent is busy")
-	require.NotNil(t, m.chat.EnsureAnimating(), "a visible spinning message must arm the clock")
-	require.True(t, m.chat.animRunning)
+	require.False(t, m.animClock.frozen, "setSessionMessages must allow animations when agent is busy")
+	require.NotNil(t, m.ensureAnimating(), "a visible spinning message must arm the clock")
+	require.True(t, m.animClock.running)
 }
 
 // TestBusyProbeReEnablesFrozenAnimationClock pins the boot race: a session
@@ -629,21 +596,21 @@ func TestBusyProbeReEnablesFrozenAnimationClock(t *testing.T) {
 	require.False(t, m.isAgentBusy(), "boot: the memoized busy state is not populated yet")
 	cmd := m.setSessionMessages(msgs)
 	require.Nil(t, cmd)
-	require.False(t, m.chat.animAllowed, "the boot reload must freeze the clock off the unpopulated cache")
-	require.Nil(t, m.chat.EnsureAnimating(), "the frozen clock must not arm")
-	require.False(t, m.chat.animRunning)
+	require.True(t, m.animClock.frozen, "the boot reload must freeze the clock off the unpopulated cache")
+	require.Nil(t, m.ensureAnimating(), "the frozen clock must not arm")
+	require.False(t, m.animClock.running)
 
 	// The authoritative probe lands: the agent is busy. The gate must
 	// re-open so the visible spinner ticks.
 	m.applyBusyState(busyStateMsg{gen: m.busyFetchGen, ready: true, agentBusy: true})
-	require.True(t, m.chat.animAllowed, "a busy probe must re-enable the animation gate")
-	require.NotNil(t, m.chat.EnsureAnimating(), "a visible spinning item must arm the clock once allowed")
-	require.True(t, m.chat.animRunning)
+	require.False(t, m.animClock.frozen, "a busy probe must re-enable the animation gate")
+	require.NotNil(t, m.ensureAnimating(), "a visible spinning item must arm the clock once allowed")
+	require.True(t, m.animClock.running)
 
 	// An idle probe must not re-freeze the clock on its own: the ghost
 	// guard belongs to the session reload, not to the probe.
 	m.applyBusyState(busyStateMsg{gen: m.busyFetchGen, ready: true, agentBusy: false})
-	require.True(t, m.chat.animAllowed, "an idle probe must leave the gate alone")
+	require.False(t, m.animClock.frozen, "an idle probe must leave the gate alone")
 }
 
 // TestStaleBusyRefreshDiscardedAndReDispatched pins the generation guard for
@@ -689,16 +656,14 @@ func TestStalePromptQueueDiscardedAndReDispatched(t *testing.T) {
 	ws := &countingWorkspace{ready: true, queued: []string{"real"}}
 	m := newBusyUI(ws)
 	warmCaches(m, false)
-	m.promptQueue = 1
-	m.promptQueueItems = []string{"real"}
+	m.promptQueue.SetFetched([]string{"real"})
 
 	// A fetch is in flight; capture its generation, then a newer transition
 	// (esc clears the queue) supersedes it.
 	m.promptQueueInFlight = true
 	staleGen := m.promptQueueGen
 	m.invalidatePromptQueue()
-	m.promptQueue = 0
-	m.promptQueueItems = nil
+	m.promptQueue.ClearServer()
 
 	// The stale fetch (still saw one prompt) lands for the same session.
 	cmds := m.applyPromptQueue(promptQueueMsg{
@@ -706,9 +671,9 @@ func TestStalePromptQueueDiscardedAndReDispatched(t *testing.T) {
 		gen:        staleGen,
 		prompts:    []string{"stale"},
 	})
-	require.Zero(t, m.promptQueue,
+	require.Zero(t, m.promptQueue.Shown(),
 		"a stale queue result must not repopulate the cleared queue")
-	require.Empty(t, m.promptQueueItems)
+	require.Empty(t, m.promptQueue.Items())
 	require.NotEmpty(t, cmds,
 		"a stale queue result must re-dispatch the authoritative fetch")
 	require.True(t, m.promptQueueInFlight, "the re-dispatched fetch must be in flight")
@@ -732,7 +697,7 @@ func TestStalePromptQueuePreservesSessionScoping(t *testing.T) {
 		gen:        gen,
 		prompts:    []string{"from other session"},
 	})
-	require.Zero(t, m.promptQueue,
+	require.Zero(t, m.promptQueue.Shown(),
 		"a result from a different session must never populate the queue")
 	require.NotEmpty(t, cmds, "a session-mismatched result must re-fetch for the current session")
 }
@@ -792,6 +757,85 @@ func TestBusyRefreshCarriesReadyAndModel(t *testing.T) {
 	sel := m.selectedLargeModel()
 	require.NotNil(t, sel)
 	require.Equal(t, "test-model", sel.ModelCfg.Model, "the probe must land the model in the cache")
+}
+
+// statusWorkspace answers the busy probe's agent questions in one call, as
+// the client/server workspace does.
+type statusWorkspace struct {
+	countingWorkspace
+	status             workspace.AgentStatus
+	statusCalls        int
+	sessionStatusCalls int
+}
+
+func (w *statusWorkspace) AgentStatus() workspace.AgentStatus {
+	w.statusCalls++
+	return w.status
+}
+
+func (w *statusWorkspace) AgentSessionStatus(string) (bool, workspace.AgentModel) {
+	w.sessionStatusCalls++
+	return w.status.Busy, w.status.Model
+}
+
+// TestBusyRefreshUsesSingleAgentStatus: a workspace that reports the
+// agent's status in one round trip is asked once per probe instead of
+// once each for readiness, busy state and model.
+func TestBusyRefreshUsesSingleAgentStatus(t *testing.T) {
+	pinTTLs(t)
+
+	ws := &statusWorkspace{status: workspace.AgentStatus{
+		Busy:  true,
+		Model: workspace.AgentModel{ModelCfg: config.SelectedModel{Model: "test-model", Provider: "prov"}},
+	}}
+	m := newBusyUI(ws)
+
+	_, cmd := m.Update(plainMsg{}) // stale caches: the backstop dispatches
+	runCmds(m, cmd)
+
+	require.Equal(t, 1, ws.statusCalls)
+	require.LessOrEqual(t, ws.sessionStatusCalls, 1)
+	require.Zero(t, ws.agentBusyCalls)
+	require.Zero(t, ws.modelCalls)
+	require.True(t, m.agentReady)
+	sel := m.selectedLargeModel()
+	require.NotNil(t, sel)
+	require.Equal(t, "test-model", sel.ModelCfg.Model)
+}
+
+// sessionModelWorkspace runs its session on a model off the default.
+type sessionModelWorkspace struct {
+	*statusWorkspace
+	sessionModel workspace.AgentModel
+}
+
+func (w *sessionModelWorkspace) AgentSessionStatus(string) (bool, workspace.AgentModel) {
+	return false, w.sessionModel
+}
+
+// TestBusyRefreshShowsSessionModel: the probe reports the current session's
+// model in place of the default while keeping the workspace's agent, so
+// the input mode still follows it.
+func TestBusyRefreshShowsSessionModel(t *testing.T) {
+	pinTTLs(t)
+
+	ws := &sessionModelWorkspace{
+		statusWorkspace: &statusWorkspace{status: workspace.AgentStatus{Model: workspace.AgentModel{
+			Agent:    config.AgentPlan,
+			ModelCfg: config.SelectedModel{Model: "default-model", Provider: "prov"},
+		}}},
+		sessionModel: workspace.AgentModel{ModelCfg: config.SelectedModel{Model: "session-model", Provider: "prov"}},
+	}
+	m := newBusyUI(ws)
+
+	_, cmd := m.Update(plainMsg{}) // stale caches: the backstop dispatches
+	runCmds(m, cmd)
+
+	sel := m.selectedLargeModel()
+	require.NotNil(t, sel)
+	require.Equal(t, "session-model", sel.ModelCfg.Model)
+	require.Equal(t, config.AgentPlan, sel.Agent)
+	require.Equal(t, uiInputModePlan, m.mode)
 }
 
 // TestAgentModelChangedRefreshesModel: after a model change
@@ -915,13 +959,13 @@ func TestRemoteYoloToggleUpdatesEditorPrompt(t *testing.T) {
 	m := newBusyUI(ws)
 	m.textarea.Focus()
 	m.textarea.SetWidth(40)
-	m.yoloCache.set(false)
-	m.setEditorPrompt(false)
+	m.permModeCache.set(permission.PermissionModeNormal)
+	m.setEditorPrompt(permission.PermissionModeNormal)
 	normalPrompt := ansi.Strip(m.textarea.View())
 
 	// A remote toggle flips yolo on; delivered via an off-thread refresh.
-	m.applyBusyState(busyStateMsg{gen: m.busyFetchGen, yolo: true})
-	require.True(t, m.yoloModeCached(), "the refresh must write the new yolo value through the cache")
+	m.applyBusyState(busyStateMsg{gen: m.busyFetchGen, permMode: permission.PermissionModeYolo})
+	require.Equal(t, permission.PermissionModeYolo, m.permModeCached(), "the refresh must write the new mode through the cache")
 	yoloPrompt := ansi.Strip(m.textarea.View())
 	require.NotEqual(t, normalPrompt, yoloPrompt,
 		"a remote yolo toggle must change the rendered editor prompt")
@@ -929,55 +973,174 @@ func TestRemoteYoloToggleUpdatesEditorPrompt(t *testing.T) {
 		"the yolo prompt icon must render after a remote toggle")
 
 	// Flipping back off must restore the normal prompt.
-	m.applyBusyState(busyStateMsg{gen: m.busyFetchGen, yolo: false})
-	require.False(t, m.yoloModeCached())
+	m.applyBusyState(busyStateMsg{gen: m.busyFetchGen, permMode: permission.PermissionModeNormal})
+	require.Equal(t, permission.PermissionModeNormal, m.permModeCached())
 	require.Equal(t, normalPrompt, ansi.Strip(m.textarea.View()),
 		"toggling yolo off must restore the normal editor prompt")
 }
 
-// TestBusyRefreshIsSessionScoped pins the fork's session-scoped busy feature:
-// isCurrentSessionBusy reflects only the VIEWED session's activity, never the
-// agent's activity in another session (fork: session-scoped busy).
-func TestBusyRefreshIsSessionScoped(t *testing.T) {
-	pinTTLs(t)
+// Workspace methods these tests never drive, stubbed so the fake keeps
+// satisfying the interface as it grows.
+func (w *countingWorkspace) CreateSession(_ context.Context, _ string) (session.Session, error) {
+	return session.Session{}, nil
+}
 
-	refresh := func(m *UI) {
-		cmd := m.dispatchBusyRefresh()
-		require.NotNil(t, cmd)
-		m.Update(cmd())
-	}
+func (w *countingWorkspace) GetSession(_ context.Context, _ string) (session.Session, error) {
+	return session.Session{}, nil
+}
 
-	t.Run("current session busy", func(t *testing.T) {
-		ws := &countingWorkspace{ready: true, sessionBusy: true}
-		m := newBusyUI(ws)
-		refresh(m)
-		require.True(t, m.isCurrentSessionBusy(),
-			"the viewed session's own activity must read as busy")
-	})
+func (w *countingWorkspace) ListSessions(_ context.Context) ([]session.Session, error) {
+	return nil, nil
+}
 
-	t.Run("another session busy does not affect current", func(t *testing.T) {
-		ws := &countingWorkspace{ready: true, sessionBusy: false}
-		m := newBusyUI(ws)
-		refresh(m)
-		require.False(t, m.isCurrentSessionBusy(),
-			"a session not busy must not mark the current session busy")
-		for _, id := range ws.sessionBusyCalls {
-			require.Equal(t, "s1", id, "AgentIsSessionBusy must be scoped to the current session")
-		}
-	})
+func (w *countingWorkspace) ListChildSessions(_ context.Context, _ string) ([]session.Session, error) {
+	return nil, nil
+}
 
-	t.Run("agent not ready", func(t *testing.T) {
-		ws := &countingWorkspace{ready: false, sessionBusy: true}
-		m := newBusyUI(ws)
-		refresh(m)
-		require.False(t, m.isCurrentSessionBusy(), "a not-ready agent must not read as busy")
-	})
+func (w *countingWorkspace) ListAllChildSessions(_ context.Context) ([]session.Session, error) {
+	return nil, nil
+}
 
-	t.Run("no active session", func(t *testing.T) {
-		ws := &countingWorkspace{ready: true, sessionBusy: true}
-		m := newBusyUI(ws)
-		m.session = nil
-		refresh(m)
-		require.False(t, m.isCurrentSessionBusy(), "no active session must not read as busy")
-	})
+func (w *countingWorkspace) SaveSession(_ context.Context, _ session.Session) (session.Session, error) {
+	return session.Session{}, nil
+}
+
+func (w *countingWorkspace) SetSessionChannel(_ context.Context, _ string, _ string) (session.Session, error) {
+	return session.Session{}, nil
+}
+func (w *countingWorkspace) DeleteSession(_ context.Context, _ string) error    { return nil }
+func (w *countingWorkspace) CreateAgentToolSessionID(_ string, _ string) string { return "" }
+func (w *countingWorkspace) ParseAgentToolSessionID(_ string) (string, string, bool) {
+	return "", "", false
+}
+func (w *countingWorkspace) SetCurrentSession(_ context.Context, _ string) error { return nil }
+func (w *countingWorkspace) ListAllUserMessages(_ context.Context) ([]message.Message, error) {
+	return nil, nil
+}
+func (w *countingWorkspace) RoutesChannelEvents() bool { return false }
+func (w *countingWorkspace) AgentRun(_ context.Context, _ string, _ string, _ ...message.Attachment) error {
+	return nil
+}
+
+func (w *countingWorkspace) AgentRunChannel(_ context.Context, _ string, _ string, _ string, _ ...message.Attachment) error {
+	return nil
+}
+
+func (w *countingWorkspace) AgentRunShellCommand(_ context.Context, _ string, _ string, _ int, _ func(string), _ bool) (proto.ShellCommandResponse, error) {
+	return proto.ShellCommandResponse{}, nil
+}
+func (w *countingWorkspace) AgentListCronTasks(_ string) []scheduler.Task     { return nil }
+func (w *countingWorkspace) AgentSetMain(_ string) error                      { return nil }
+func (w *countingWorkspace) AgentSummarize(_ context.Context, _ string) error { return nil }
+func (w *countingWorkspace) UpdateAgentModel(_ context.Context) error         { return nil }
+func (w *countingWorkspace) SetSessionModel(_ context.Context, _ string, _ config.SelectedModel) error {
+	return nil
+}
+func (w *countingWorkspace) InitCoderAgent(_ context.Context) error               { return nil }
+func (w *countingWorkspace) InitCoderAgentNonInteractive(_ context.Context) error { return nil }
+func (w *countingWorkspace) GetDefaultSmallModel(_ string) config.SelectedModel {
+	return config.SelectedModel{}
+}
+func (w *countingWorkspace) PermissionGrant(_ permission.PermissionRequest) bool { return false }
+func (w *countingWorkspace) PermissionGrantPersistent(_ permission.PermissionRequest) bool {
+	return false
+}
+func (w *countingWorkspace) PermissionDeny(_ permission.PermissionRequest) bool { return false }
+func (w *countingWorkspace) HostContext(_ context.Context) (proto.HostContext, error) {
+	return proto.HostContext{}, nil
+}
+func (w *countingWorkspace) QuestionAnswer(_ string, _ []question.Answer) bool { return false }
+func (w *countingWorkspace) QuestionCancel(_ string) bool                      { return false }
+func (w *countingWorkspace) PinentryRespond(_ string, _ string) bool           { return false }
+func (w *countingWorkspace) PinentryCancel(_ string) bool                      { return false }
+func (w *countingWorkspace) SSHRespond(_ string, _ string) bool                { return false }
+func (w *countingWorkspace) SSHCancel(_ string) bool                           { return false }
+func (w *countingWorkspace) FileTrackerLastReadTime(_ context.Context, _ string, _ string) time.Time {
+	return time.Time{}
+}
+
+func (w *countingWorkspace) FileTrackerListReadFiles(_ context.Context, _ string) ([]string, error) {
+	return nil, nil
+}
+
+func (w *countingWorkspace) ListSessionHistory(_ context.Context, _ string) ([]history.File, error) {
+	return nil, nil
+}
+func (w *countingWorkspace) ListAgentTasks(_ string) []workspace.AgentTask { return nil }
+func (w *countingWorkspace) AgentTask(_ string) (workspace.AgentTask, bool) {
+	return workspace.AgentTask{}, false
+}
+
+func (w *countingWorkspace) AgentTaskByHandle(_ string, _ string) (workspace.AgentTask, bool) {
+	return workspace.AgentTask{}, false
+}
+
+func (w *countingWorkspace) SendAgentMessage(_ context.Context, _ string, _ string, _ string, _ []message.Attachment) error {
+	return nil
+}
+func (w *countingWorkspace) CancelAgentTask(_ context.Context, _ string) error { return nil }
+func (w *countingWorkspace) ShouldOnboard() bool                               { return false }
+func (w *countingWorkspace) GitBranch(_ context.Context) (string, error)       { return "", nil }
+func (w *countingWorkspace) Resolver() config.VariableResolver                 { return nil }
+func (w *countingWorkspace) LoadDiagnostics() []config.LoadDiagnostic          { return nil }
+func (w *countingWorkspace) UpdatePreferredModel(_ config.Scope, _ config.SelectedModelType, _ config.SelectedModel) error {
+	return nil
+}
+func (w *countingWorkspace) SetCompactMode(_ config.Scope, _ bool) error             { return nil }
+func (w *countingWorkspace) SetProviderAPIKey(_ config.Scope, _ string, _ any) error { return nil }
+func (w *countingWorkspace) SetConfigField(_ config.Scope, _ string, _ any) error    { return nil }
+func (w *countingWorkspace) SetConfigFields(_ config.Scope, _ map[string]any) error  { return nil }
+func (w *countingWorkspace) RemoveConfigField(_ config.Scope, _ string) error        { return nil }
+func (w *countingWorkspace) ImportCopilot() (*oauth.Token, bool)                     { return nil, false }
+
+func (w *countingWorkspace) RefreshOAuthToken(_ context.Context, _ config.Scope, _ string) error {
+	return nil
+}
+func (w *countingWorkspace) ProjectNeedsInitialization() (bool, error) { return false, nil }
+func (w *countingWorkspace) MarkProjectInitialized() error             { return nil }
+func (w *countingWorkspace) InitializePrompt() (string, error)         { return "", nil }
+func (w *countingWorkspace) ListSkills(_ context.Context) ([]skills.CatalogEntry, error) {
+	return nil, nil
+}
+
+func (w *countingWorkspace) ReadSkill(_ context.Context, _ string) ([]byte, skills.SkillReadResult, error) {
+	return nil, skills.SkillReadResult{}, nil
+}
+func (w *countingWorkspace) ReloadSkills() error                                 { return nil }
+func (w *countingWorkspace) ReloadModelDiscovery(_ context.Context) (int, error) { return 0, nil }
+func (w *countingWorkspace) GetSkillStates() []*skills.SkillState                { return nil }
+func (w *countingWorkspace) ReadMCPResource(_ context.Context, _ string, _ string) ([]workspace.MCPResourceContents, error) {
+	return nil, nil
+}
+
+func (w *countingWorkspace) CallMCPTool(_ context.Context, _ string, _ string, _ map[string]any) (workspace.MCPToolCallResult, error) {
+	return workspace.MCPToolCallResult{}, nil
+}
+
+func (w *countingWorkspace) GetMCPPrompt(_ string, _ string, _ map[string]string) (string, error) {
+	return "", nil
+}
+func (w *countingWorkspace) EnableDockerMCP(_ context.Context) error        { return nil }
+func (w *countingWorkspace) DisableDockerMCP() error                        { return nil }
+func (w *countingWorkspace) MCPReconnect(_ context.Context, _ string) error { return nil }
+func (w *countingWorkspace) MCPSetServerDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
+}
+
+func (w *countingWorkspace) MCPSetServerConfigDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
+}
+
+func (w *countingWorkspace) MCPStartServer(_ context.Context, _ string) error { return nil }
+
+func (w *countingWorkspace) MCPAuthenticate(_ context.Context, _ string) error { return nil }
+
+func (w *countingWorkspace) SkillsDisabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *countingWorkspace) SkillSetDisabled(_ context.Context, _ string, _ bool) error { return nil }
+
+func (w *countingWorkspace) SkillsEnabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *countingWorkspace) SkillSetConfigDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
 }

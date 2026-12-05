@@ -21,7 +21,8 @@ func TestTUIOptions_UnmarshalLegacyStringThemeKeepsActive(t *testing.T) {
 	// An explicit active_theme wins over the legacy string.
 	var opts TUIOptions
 	require.NoError(t, json.Unmarshal(
-		[]byte(`{"active_theme":"charmtone","theme":"gruvbox-dark"}`), &opts))
+		[]byte(`{"active_theme":"charmtone","theme":"gruvbox-dark"}`), &opts,
+	))
 	require.Equal(t, "charmtone", opts.ActiveTheme)
 }
 
@@ -29,6 +30,7 @@ func TestTUIOptions_IgnoresLegacyInlineThemeMap(t *testing.T) {
 	t.Parallel()
 	var opts TUIOptions
 	require.NoError(t, json.Unmarshal(
-		[]byte(`{"active_theme":"my-theme","theme":{"my-theme":{"base":"charmtone"}}}`), &opts))
+		[]byte(`{"active_theme":"my-theme","theme":{"my-theme":{"base":"charmtone"}}}`), &opts,
+	))
 	require.Equal(t, "my-theme", opts.ActiveTheme)
 }

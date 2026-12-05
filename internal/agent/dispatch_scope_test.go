@@ -46,7 +46,7 @@ func finishedDispatchWithPrompting(t *testing.T, mutate func(workspacePath strin
 	sealGitConfig(t)
 	agent := newGatedDispatchAgent()
 	c, _ := newInjectionEnv(t, agent)
-	c.permissions = permission.NewPermissionService(c.cfg.WorkingDir(), false, nil)
+	c.permissions = newTestPermissionService(c.cfg.WorkingDir(), false, nil)
 	tool := c.dispatchTool()
 	handle := decodeDispatchHandle(t, runDispatchToolCall(t, tool, DispatchAgentParams{Prompt: "fix the bug", Branch: "main", Handle: "tester"}))
 	agent.waitRunning(t)

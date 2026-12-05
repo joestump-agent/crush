@@ -668,9 +668,9 @@ func (c *coordinator) runDispatchOverTransport(ctx context.Context, run dispatch
 // queries about the run through the same task.
 func (c *coordinator) recordDispatchTask(run dispatchRun, taskID string) {
 	run.reg.SetTaskID(run.entry.ID, taskID)
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	records := c.dispatchRecords
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	if records != nil {
 		if err := records.RecordTask(run.entry.ID, taskID); err != nil {
 			slog.Warn("Failed to record dispatch task id", "dispatch_id", run.entry.ID, "error", err)
@@ -691,7 +691,7 @@ func (c *coordinator) cancelOrphanedDispatchRun(ctx context.Context, run dispatc
 	run.agent.Cancel(run.sessionID)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		if !run.agent.IsSessionBusy(run.sessionID) {
+		if !run.agent.HasPendingWork(run.sessionID) {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -710,15 +710,15 @@ func (c *coordinator) cancelOrphanedDispatchRun(ctx context.Context, run dispatc
 // construction, before the first dispatch; nil disables dispatching —
 // the tool refuses, and no dispatch ever runs unserved (#347).
 func (c *coordinator) SetDispatchHost(host DispatchHost) {
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	c.liveDispatchMu.Lock()
+	defer c.liveDispatchMu.Unlock()
 	c.dispatchHost = host
 }
 
 // dispatchHost returns the wired A2A host, if any.
 func (c *coordinator) a2aHost() DispatchHost {
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	c.liveDispatchMu.Lock()
+	defer c.liveDispatchMu.Unlock()
 	return c.dispatchHost
 }
 
@@ -781,7 +781,8 @@ func resolvedSkills(store *config.ConfigStore, requested []string) []*skills.Ski
 	if store == nil {
 		return nil
 	}
-	all, _ := discoverSkills(store)
+	mgr := discoverSkills(store)
+	all := mgr.AllSkills()
 	if len(requested) == 0 {
 		return all
 	}

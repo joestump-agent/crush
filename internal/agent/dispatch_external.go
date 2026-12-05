@@ -162,7 +162,8 @@ func (c *coordinator) dispatchExternal(ctx context.Context, params DispatchAgent
 	if len(local) > 0 {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
 			"agent %q is an external A2A agent; omit %s, which only apply to agents that run locally",
-			agentCfg.ID, strings.Join(local, ", "))), nil
+			agentCfg.ID, strings.Join(local, ", "),
+		)), nil
 	}
 
 	sessionID := tools.GetSessionFromContext(ctx)
@@ -186,7 +187,8 @@ func (c *coordinator) dispatchExternal(ctx context.Context, params DispatchAgent
 		limit := c.cfg.Config().Options.GetDispatchMaxConcurrent()
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
 			"dispatch at capacity: %d agents are already running (dispatch.max_concurrent=%d); wait for one to finish or cancel one",
-			running, limit)), nil
+			running, limit,
+		)), nil
 	}
 	token, err := c.resolveExternalToken(ctx, agentCfg)
 	if err != nil {

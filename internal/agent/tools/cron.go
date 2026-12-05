@@ -169,7 +169,8 @@ func NewCronDeleteTool(store *scheduler.Store) fantasy.AgentTool {
 			task, err := store.Delete(sessionID, params.ID)
 			if errors.Is(err, scheduler.ErrTaskNotFound) {
 				return fantasy.NewTextErrorResponse(
-					fmt.Sprintf("no scheduled task with ID %q in this session", params.ID)), nil
+					fmt.Sprintf("no scheduled task with ID %q in this session", params.ID),
+				), nil
 			}
 			if err != nil {
 				return fantasy.ToolResponse{}, err

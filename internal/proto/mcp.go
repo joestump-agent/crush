@@ -149,6 +149,12 @@ type MCPClientInfo struct {
 	// tell whether an A2UI surface interaction round-trips to the server
 	// without access to the server-side tool registry.
 	A2UITools []string `json:"a2ui_tools,omitempty"`
+	// ChannelOptIn reports whether the server is opted in as a channel,
+	// whatever its connection state.
+	ChannelOptIn bool `json:"channel_opt_in,omitempty"`
+	// ChannelCapable reports whether the server declared the
+	// claude/channel capability, whether or not it is opted in.
+	ChannelCapable bool `json:"channel_capable,omitempty"`
 }
 
 type MCPPromptArgument struct {

@@ -50,6 +50,10 @@ func PlanReadyMarkerPresent(text string) bool {
 }
 
 func planMarkerPresent(text, marker string) bool {
+	// A marker line contains the marker, so text without it has none.
+	if !strings.Contains(text, marker) {
+		return false
+	}
 	for line := range strings.SplitSeq(text, "\n") {
 		if planMarkerLine(line, marker) {
 			return true
@@ -84,6 +88,11 @@ func StripPlanMarkers(text string) string {
 }
 
 func stripPlanMarker(text, marker string) string {
+	// A marker line contains the marker, so text without it has nothing
+	// to strip.
+	if !strings.Contains(text, marker) {
+		return text
+	}
 	lines := strings.Split(text, "\n")
 	kept := lines[:0]
 	inFence := false
@@ -206,6 +215,18 @@ func IsAllowedImageType(path string) bool {
 func IsImagePath(path string) bool {
 	lowerPath := strings.ToLower(path)
 	return slices.ContainsFunc(AllowedImageTypes, func(ext string) bool {
+		return strings.HasSuffix(lowerPath, ext)
+	})
+}
+
+// AllowedAudioTypes defines the permitted audio file types.
+var AllowedAudioTypes = []string{".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
+
+// IsAudioPath reports whether the given path has one of the allowed audio
+// file extensions.
+func IsAudioPath(path string) bool {
+	lowerPath := strings.ToLower(path)
+	return slices.ContainsFunc(AllowedAudioTypes, func(ext string) bool {
 		return strings.HasSuffix(lowerPath, ext)
 	})
 }

@@ -8,13 +8,15 @@ import (
 	"os/user"
 	"strings"
 	"sync"
+	"time"
 
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/crush/internal/config"
+	"charm.land/x/nerdfont"
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/styles"
+	"github.com/charmbracelet/crush/internal/usage"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -143,7 +145,11 @@ func (h *header) drawHeader(
 	width int,
 	lspErrorCount int,
 	hyperCredits *int,
+	usageMeters []usage.Meter,
 	gitBranch string,
+	runningSubAgents int,
+	backgroundJobs int,
+	contextWindow int64,
 ) {
 	t := h.com.Styles
 	if width != h.width || compact != h.compact {
@@ -173,7 +179,11 @@ func (h *header) drawHeader(
 		detailsOpen,
 		availDetailWidth,
 		hyperCredits,
+		usageMeters,
 		gitBranch,
+		runningSubAgents,
+		backgroundJobs,
+		contextWindow,
 	)
 
 	remainingWidth := width -
@@ -206,20 +216,35 @@ func renderHeaderDetails(
 	detailsOpen bool,
 	availWidth int,
 	hyperCredits *int,
+	usageMeters []usage.Meter,
 	gitBranch string,
+	runningSubAgents int,
+	backgroundJobs int,
+	contextWindow int64,
 ) string {
 	t := com.Styles
 
 	var parts []string
 
-	if lspErrorCount > 0 {
-		parts = append(parts, t.LSP.ErrorDiagnostic.Render(fmt.Sprintf("%s%d", styles.LSPErrorIcon, lspErrorCount)))
+	// Subagents work out of sight in compact mode, so the header carries
+	// a live count of how many are still going.
+	if runningSubAgents > 0 {
+		parts = append(parts, t.Header.Percentage.Render(fmt.Sprintf(
+			"%s %d", subAgentSpinner(time.Now()), runningSubAgents,
+		)))
 	}
 
-	agentCfg := com.Config().Agents[config.AgentCoder]
-	model := com.Config().GetModelByType(agentCfg.Model)
-	if model != nil && model.ContextWindow > 0 {
-		percentage := (float64(session.CompletionTokens+session.PromptTokens) / float64(model.ContextWindow)) * 100
+	if backgroundJobs > 0 {
+		parts = append(parts, t.Header.Percentage.Render(backgroundJobsLabel(backgroundJobs)))
+	}
+
+	if lspErrorCount > 0 {
+		parts = append(parts, t.LSP.ErrorDiagnostic.Render(fmt.Sprintf("%s%d", nerdfont.Glyph(styles.LSPErrorIcon, "E"), lspErrorCount)))
+	}
+
+	// The window of the current session's model, which may not be the default.
+	if contextWindow > 0 {
+		percentage := (float64(session.CompletionTokens+session.PromptTokens) / float64(contextWindow)) * 100
 		percentageText := fmt.Sprintf("%d%%", int(percentage))
 		if session.EstimatedUsage {
 			percentageText = "~" + percentageText
@@ -231,6 +256,22 @@ func renderHeaderDetails(
 	if com.IsHyper() && hyperCredits != nil {
 		hc := t.Header.HypercreditIcon.Render(styles.HypercreditIcon) + " " + t.Header.Percentage.Render(common.FormatCredits(*hyperCredits))
 		parts = append(parts, hc)
+	}
+
+	// Show the meters the model in use draws from by tag and share used.
+	if len(usageMeters) > 0 {
+		segments := make([]string, 0, len(usageMeters))
+		for _, meter := range usageMeters {
+			if meter.IsFraction() {
+				segments = append(segments, fmt.Sprintf("%s %d%%", meter.Tag(), meter.PercentUsed()))
+			} else {
+				// An amount rather than a share, such as a credit balance.
+				segments = append(segments, fmt.Sprintf("%s %g", meter.Tag(), meter.Left))
+			}
+		}
+		quota := t.Header.HypercreditIcon.Render(styles.HypercreditIcon) + " " +
+			t.Header.Percentage.Render(strings.Join(segments, " · "))
+		parts = append(parts, quota)
 	}
 
 	const keystroke = "ctrl+d"
@@ -261,10 +302,10 @@ func renderHeaderDetails(
 	}
 	dirStr := t.Header.WorkingDir.Render(dir)
 	if gitBranch != "" {
-		// Reserve space for the dot separator between branch and path and
+		// Reserve space for the separator between branch and path and
 		// at least some of the path.
 		branchSep := t.Header.Separator.Render(" • ")
-		maxBranchWidth := max(0, availWidth-lipgloss.Width(metadata)-lipgloss.Width(dirStr)-lipgloss.Width(branchSep))
+		maxBranchWidth := max(0, availWidth-lipgloss.Width(metadata)-lipgloss.Width(cwd)-lipgloss.Width(branchSep))
 		if maxBranchWidth > 0 {
 			truncBranch := ansi.Truncate(gitBranch, maxBranchWidth, "…")
 			dirStr = t.Header.GitBranch.Render(truncBranch) + branchSep + dirStr
@@ -272,4 +313,12 @@ func renderHeaderDetails(
 	}
 	result := dirStr + metadata
 	return ansi.Truncate(result, max(0, availWidth), "…")
+}
+
+// backgroundJobsLabel counts background jobs, as in "1 job" or "3 jobs".
+func backgroundJobsLabel(n int) string {
+	if n == 1 {
+		return "1 job"
+	}
+	return fmt.Sprintf("%d jobs", n)
 }

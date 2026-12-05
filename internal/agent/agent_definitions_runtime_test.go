@@ -57,7 +57,7 @@ func writeDefinitionConfig(t *testing.T, dir, agentsJSON, optionsJSON string) {
 func newDefinitionCoordinator(t *testing.T, env fakeEnv, agentsJSON, optionsJSON string) *coordinator {
 	t.Helper()
 	writeDefinitionConfig(t, env.workingDir, agentsJSON, optionsJSON)
-	cfg, err := config.Init(env.workingDir, "", false)
+	cfg, err := config.Init(t.Context(), env.workingDir, "", false)
 	require.NoError(t, err)
 	cfg.SetupAgents()
 	return &coordinator{
@@ -78,9 +78,8 @@ func buildDefinedAgent(t *testing.T, c *coordinator, id string) SessionAgent {
 	t.Helper()
 	def, ok := c.cfg.Config().Agents[id]
 	require.True(t, ok, "agent %q not resolved", id)
-	built, err := c.buildAgent(t.Context(), def, def.Role == config.AgentRoleSubagent)
+	built, err := c.buildAgentFor(t.Context(), def, def.Role == config.AgentRoleSubagent)
 	require.NoError(t, err)
-	require.NoError(t, built.WaitReady())
 	return built
 }
 
@@ -371,7 +370,6 @@ func TestWorkerDefinitionModel(t *testing.T) {
 				ModelType: tt.modelType,
 			})
 			require.NoError(t, err)
-			require.NoError(t, dispatched.agent.WaitReady())
 			require.Equal(t, tt.want, dispatched.model.ModelCfg.Provider)
 			require.Equal(t, tt.want, dispatched.agent.Model().ModelCfg.Provider)
 		})

@@ -4,6 +4,17 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
+
+	"github.com/charmbracelet/crush/internal/commands"
+	"github.com/charmbracelet/crush/internal/history"
+	"github.com/charmbracelet/crush/internal/lsp"
+	"github.com/charmbracelet/crush/internal/oauth"
+	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/proto"
+	"github.com/charmbracelet/crush/internal/question"
+	"github.com/charmbracelet/crush/internal/scheduler"
+	"github.com/charmbracelet/crush/internal/skills"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/require"
@@ -246,4 +257,199 @@ func TestHandleChannelMessageReportsSetupErrors(t *testing.T) {
 		require.Contains(t, errs[0].Msg, "disk full")
 		require.Empty(t, ws.runCalls)
 	})
+}
+
+// Workspace methods these tests never drive, stubbed so the fake keeps
+// satisfying the interface as it grows.
+func (w *channelWorkspace) GetSession(_ context.Context, _ string) (session.Session, error) {
+	return session.Session{}, nil
+}
+
+func (w *channelWorkspace) ListSessions(_ context.Context) ([]session.Session, error) {
+	return nil, nil
+}
+
+func (w *channelWorkspace) ListChildSessions(_ context.Context, _ string) ([]session.Session, error) {
+	return nil, nil
+}
+
+func (w *channelWorkspace) ListAllChildSessions(_ context.Context) ([]session.Session, error) {
+	return nil, nil
+}
+
+func (w *channelWorkspace) SaveSession(_ context.Context, _ session.Session) (session.Session, error) {
+	return session.Session{}, nil
+}
+func (w *channelWorkspace) DeleteSession(_ context.Context, _ string) error    { return nil }
+func (w *channelWorkspace) CreateAgentToolSessionID(_ string, _ string) string { return "" }
+func (w *channelWorkspace) ParseAgentToolSessionID(_ string) (string, string, bool) {
+	return "", "", false
+}
+func (w *channelWorkspace) SetCurrentSession(_ context.Context, _ string) error { return nil }
+func (w *channelWorkspace) ListMessages(_ context.Context, _ string) ([]message.Message, error) {
+	return nil, nil
+}
+
+func (w *channelWorkspace) ListUserMessages(_ context.Context, _ string) ([]message.Message, error) {
+	return nil, nil
+}
+
+func (w *channelWorkspace) ListAllUserMessages(_ context.Context) ([]message.Message, error) {
+	return nil, nil
+}
+
+func (w *channelWorkspace) AgentRunShellCommand(_ context.Context, _ string, _ string, _ int, _ func(string), _ bool) (proto.ShellCommandResponse, error) {
+	return proto.ShellCommandResponse{}, nil
+}
+func (w *channelWorkspace) AgentIsBusy() bool                                { return false }
+func (w *channelWorkspace) AgentIsSessionBusy(_ string) bool                 { return false }
+func (w *channelWorkspace) AgentModel() workspace.AgentModel                 { return workspace.AgentModel{} }
+func (w *channelWorkspace) AgentReadyErr() error                             { return nil }
+func (w *channelWorkspace) AgentQueuedPrompts(_ string) int                  { return 0 }
+func (w *channelWorkspace) AgentQueuedPromptsList(_ string) []string         { return nil }
+func (w *channelWorkspace) AgentRunningBackgroundJobs(_ string) int          { return 0 }
+func (w *channelWorkspace) AgentListCronTasks(_ string) []scheduler.Task     { return nil }
+func (w *channelWorkspace) AgentSetMain(_ string) error                      { return nil }
+func (w *channelWorkspace) AgentSummarize(_ context.Context, _ string) error { return nil }
+func (w *channelWorkspace) UpdateAgentModel(_ context.Context) error         { return nil }
+func (w *channelWorkspace) SetSessionModel(_ context.Context, _ string, _ config.SelectedModel) error {
+	return nil
+}
+
+func (w *channelWorkspace) AgentSessionStatus(_ string) (bool, workspace.AgentModel) {
+	return false, workspace.AgentModel{}
+}
+func (w *channelWorkspace) InitCoderAgent(_ context.Context) error               { return nil }
+func (w *channelWorkspace) InitCoderAgentNonInteractive(_ context.Context) error { return nil }
+func (w *channelWorkspace) GetDefaultSmallModel(_ string) config.SelectedModel {
+	return config.SelectedModel{}
+}
+func (w *channelWorkspace) PermissionGrant(_ permission.PermissionRequest) bool { return false }
+func (w *channelWorkspace) PermissionGrantPersistent(_ permission.PermissionRequest) bool {
+	return false
+}
+func (w *channelWorkspace) PermissionDeny(_ permission.PermissionRequest) bool { return false }
+func (w *channelWorkspace) PermissionMode() permission.PermissionMode {
+	return permission.PermissionModeNormal
+}
+
+func (w *channelWorkspace) HostContext(_ context.Context) (proto.HostContext, error) {
+	return proto.HostContext{}, nil
+}
+func (w *channelWorkspace) QuestionAnswer(_ string, _ []question.Answer) bool { return false }
+func (w *channelWorkspace) QuestionCancel(_ string) bool                      { return false }
+func (w *channelWorkspace) PinentryRespond(_ string, _ string) bool           { return false }
+func (w *channelWorkspace) PinentryCancel(_ string) bool                      { return false }
+func (w *channelWorkspace) SSHRespond(_ string, _ string) bool                { return false }
+func (w *channelWorkspace) SSHCancel(_ string) bool                           { return false }
+func (w *channelWorkspace) FileTrackerLastReadTime(_ context.Context, _ string, _ string) time.Time {
+	return time.Time{}
+}
+
+func (w *channelWorkspace) FileTrackerListReadFiles(_ context.Context, _ string) ([]string, error) {
+	return nil, nil
+}
+
+func (w *channelWorkspace) ListSessionHistory(_ context.Context, _ string) ([]history.File, error) {
+	return nil, nil
+}
+func (w *channelWorkspace) ListAgentTasks(_ string) []workspace.AgentTask { return nil }
+func (w *channelWorkspace) AgentTask(_ string) (workspace.AgentTask, bool) {
+	return workspace.AgentTask{}, false
+}
+
+func (w *channelWorkspace) AgentTaskByHandle(_ string, _ string) (workspace.AgentTask, bool) {
+	return workspace.AgentTask{}, false
+}
+
+func (w *channelWorkspace) SendAgentMessage(_ context.Context, _ string, _ string, _ string, _ []message.Attachment) error {
+	return nil
+}
+func (w *channelWorkspace) CancelAgentTask(_ context.Context, _ string) error { return nil }
+func (w *channelWorkspace) LSPGetStates() map[string]workspace.LSPClientInfo {
+	return map[string]workspace.LSPClientInfo{}
+}
+
+func (w *channelWorkspace) LSPGetDiagnosticCounts(_ string) lsp.DiagnosticCounts {
+	return lsp.DiagnosticCounts{}
+}
+func (w *channelWorkspace) ShouldOnboard() bool                         { return false }
+func (w *channelWorkspace) WorkingDir() string                          { return "" }
+func (w *channelWorkspace) GitBranch(_ context.Context) (string, error) { return "", nil }
+func (w *channelWorkspace) Resolver() config.VariableResolver           { return nil }
+func (w *channelWorkspace) LoadDiagnostics() []config.LoadDiagnostic    { return nil }
+func (w *channelWorkspace) UpdatePreferredModel(_ config.Scope, _ config.SelectedModelType, _ config.SelectedModel) error {
+	return nil
+}
+func (w *channelWorkspace) SetCompactMode(_ config.Scope, _ bool) error             { return nil }
+func (w *channelWorkspace) SetProviderAPIKey(_ config.Scope, _ string, _ any) error { return nil }
+func (w *channelWorkspace) SetConfigField(_ config.Scope, _ string, _ any) error    { return nil }
+func (w *channelWorkspace) SetConfigFields(_ config.Scope, _ map[string]any) error  { return nil }
+func (w *channelWorkspace) RemoveConfigField(_ config.Scope, _ string) error        { return nil }
+func (w *channelWorkspace) ImportCopilot() (*oauth.Token, bool)                     { return nil, false }
+
+func (w *channelWorkspace) RefreshOAuthToken(_ context.Context, _ config.Scope, _ string) error {
+	return nil
+}
+func (w *channelWorkspace) ProjectNeedsInitialization() (bool, error) { return false, nil }
+func (w *channelWorkspace) MarkProjectInitialized() error             { return nil }
+func (w *channelWorkspace) InitializePrompt() (string, error)         { return "", nil }
+func (w *channelWorkspace) ListSkills(_ context.Context) ([]skills.CatalogEntry, error) {
+	return nil, nil
+}
+
+func (w *channelWorkspace) ReadSkill(_ context.Context, _ string) ([]byte, skills.SkillReadResult, error) {
+	return nil, skills.SkillReadResult{}, nil
+}
+func (w *channelWorkspace) ReloadSkills() error                                 { return nil }
+func (w *channelWorkspace) ReloadModelDiscovery(_ context.Context) (int, error) { return 0, nil }
+func (w *channelWorkspace) GetSkillStates() []*skills.SkillState                { return nil }
+func (w *channelWorkspace) MCPGetStates() map[string]mcp.ClientInfo {
+	return map[string]mcp.ClientInfo{}
+}
+
+func (w *channelWorkspace) ReadMCPResource(_ context.Context, _ string, _ string) ([]workspace.MCPResourceContents, error) {
+	return nil, nil
+}
+
+func (w *channelWorkspace) ListMCPPrompts(_ context.Context) ([]commands.MCPPrompt, error) {
+	return nil, nil
+}
+
+func (w *channelWorkspace) CallMCPTool(_ context.Context, _ string, _ string, _ map[string]any) (workspace.MCPToolCallResult, error) {
+	return workspace.MCPToolCallResult{}, nil
+}
+
+func (w *channelWorkspace) GetMCPPrompt(_ string, _ string, _ map[string]string) (string, error) {
+	return "", nil
+}
+func (w *channelWorkspace) EnableDockerMCP(_ context.Context) error                { return nil }
+func (w *channelWorkspace) DisableDockerMCP() error                                { return nil }
+func (w *channelWorkspace) MCPReconnect(_ context.Context, _ string) error         { return nil }
+func (w *channelWorkspace) MCPServersDisabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *channelWorkspace) MCPSetServerDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
+}
+
+func (w *channelWorkspace) MCPSetServerConfigDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
+}
+
+func (w *channelWorkspace) MCPServersEnabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *channelWorkspace) MCPStartServer(_ context.Context, _ string) error { return nil }
+
+func (w *channelWorkspace) MCPAuthenticate(_ context.Context, _ string) error { return nil }
+
+func (w *channelWorkspace) MCPPendingAuth() []mcp.PendingAuthServer            { return nil }
+func (w *channelWorkspace) MCPAuthURL(_ string) string                         { return "" }
+func (w *channelWorkspace) SkillsDisabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *channelWorkspace) SkillSetDisabled(_ context.Context, _ string, _ bool) error { return nil }
+
+func (w *channelWorkspace) SkillsEnabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *channelWorkspace) SkillSetConfigDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
 }

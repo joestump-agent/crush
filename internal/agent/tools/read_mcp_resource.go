@@ -217,6 +217,11 @@ func NewReadMCPResourceTool(cfg *config.ConfigStore, permissions permission.Serv
 			divert := GetChannelFromContext(ctx) == "" &&
 				!cfg.Config().Options.DisableA2UI &&
 				GetContentWidthFromContext(ctx) > 0
+			if !divert {
+				// Resources are third-party output that rides along in every
+				// later request, so bound them like MCP tool results.
+				return fantasy.NewTextResponse(mcp.ResourceText(contents, cfg.Config().Options.DataDirectory)), nil
+			}
 			textParts, metadata := splitMCPResourceContents(contents, divert, params.MCPName)
 
 			if len(textParts) == 0 {

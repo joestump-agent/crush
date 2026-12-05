@@ -22,7 +22,7 @@ import (
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/dispatch"
-	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/permission/testutil"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
 )
@@ -497,7 +497,7 @@ func TestStreamDispatchInputRequiredRoundTrip(t *testing.T) {
 // permission through its scoped permission service (#353).
 func startRequestingServer(t *testing.T, calls ...string) (*ServerFactory, *Server, *requestingRunner) {
 	t.Helper()
-	svc := permission.NewPermissionService(t.TempDir(), false, nil)
+	svc := testutil.NewSkipService(t.TempDir(), false, nil)
 	runner := newRequestingRunner(svc, calls...)
 	factory := NewServerFactory(t.TempDir())
 	server, err := factory.StartServer(t.Context(), ServerParams{

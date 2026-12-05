@@ -52,7 +52,8 @@ func (s *Store) ensureVecTable(ctx context.Context) error {
 	// would be ignored and every subsequent insert would mismatch. Fail
 	// with something actionable instead.
 	var existingDDL string
-	switch err := s.db.QueryRowContext(ctx,
+	switch err := s.db.QueryRowContext(
+		ctx,
 		`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunk_vectors'`,
 	).Scan(&existingDDL); {
 	case err == nil:
@@ -60,7 +61,8 @@ func (s *Store) ensureVecTable(ctx context.Context) error {
 			if dim, convErr := strconv.Atoi(m[1]); convErr == nil && dim != s.cfg.Dimension {
 				return fmt.Errorf(
 					"chunk_vectors was built for dimension %d but the configured embedding dimension is %d; drop the chunks and chunk_vectors tables to re-index at the new dimension",
-					dim, s.cfg.Dimension)
+					dim, s.cfg.Dimension,
+				)
 			}
 		}
 	case errors.Is(err, sql.ErrNoRows):

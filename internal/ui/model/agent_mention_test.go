@@ -19,7 +19,7 @@ import (
 // delivery sink, and an optional resolved config for the definition
 // completions.
 type agentMentionWorkspace struct {
-	slashCommandWorkspace
+	*slashCommandWorkspace
 	byHandle   map[string]workspace.AgentTask
 	delivered  []deliveredMessage
 	deliverErr error

@@ -27,7 +27,8 @@ func scan(t *testing.T, line string, skills ...string) []string {
 }
 
 func TestScanPromptTokensFileMentions(t *testing.T) {
-	require.Equal(t,
+	require.Equal(
+		t,
 		[]string{"file:@foo.go", "file:@bar.md"},
 		scan(t, "see @foo.go and @bar.md end"),
 	)

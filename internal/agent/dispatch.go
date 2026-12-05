@@ -205,7 +205,7 @@ func (c *coordinator) BuildDispatchToolchain(_ context.Context, opts DispatchToo
 	if c.permissions != nil {
 		permissions = permission.NewScopedPermissionService(c.permissions, dir, allowedTools)
 	} else {
-		permissions = permission.NewPermissionService(dir, c.cfg.Overrides().SkipPermissionRequests, allowedTools)
+		permissions = permission.NewPermissionService(dir, allowedTools, nil)
 	}
 
 	t := &DispatchToolchain{
@@ -244,7 +244,7 @@ var dispatchCapabilityTools = []string{
 // permissions deny writes), never the dispatched workspace's own config,
 // which must not widen what the user denied at the top (#374).
 func dispatchAllowedTools(workerCfg config.Agent, disabled []string) []string {
-	return effectiveToolNames(workerCfg.AllowedTools, disabled)
+	return filterDisabledTools(workerCfg.AllowedTools, disabled)
 }
 
 // buildDispatchTools constructs the dispatched agent's tools against the
@@ -270,27 +270,25 @@ func (c *coordinator) buildDispatchTools(workerCfg config.Agent, t *DispatchTool
 		}
 	}
 
-	// Effective bash allow-list, same merge as buildTools: the workspace
-	// config's list plus the parent store's runtime overrides
-	// (--allow-commands / --allow-all-commands).
-	bashOverrides := c.cfg.Overrides()
-	allowedCommands := append(append([]string{}, scoped.Options.AllowedCommands...), bashOverrides.AllowedCommands...)
-	allowAllCommands := scoped.Options.AllowAllCommands || bashOverrides.AllowAllCommands
-
 	dataDir := scoped.Options.DataDirectory
 	logFile := filepath.Join(dataDir, "logs", "crush.log")
+	// Background jobs belong to the toolchain, so a run's teardown can
+	// kill exactly its own jobs (KillOwned) without touching the parent
+	// session's.
+	jobs := tools.NewBackgroundJobs(t, c.sessions, c.roots)
 
 	allTools := []fantasy.AgentTool{
-		tools.NewBashTool(t.permissions, dir, dataDir, scoped.Options.Attribution, modelID, allowedCommands, allowAllCommands),
+		tools.NewBashTool(t.permissions, dir, dataDir, scoped.Options.Attribution, modelID, scoped.Options.GetMaxBackgroundJobs(), scoped.Options.GetCoreutils(), c.bashPermissions(scoped.Permissions), jobs, c.toolProgress, tools.WithAllowAllCommands(scoped.Options.AllowAllCommands || c.bashAllowAllCommands())),
 		tools.NewCrushLogsTool(logFile),
-		tools.NewJobOutputTool(dataDir),
-		tools.NewJobKillTool(),
+		tools.NewJobOutputTool(dataDir, jobs, c.toolProgress),
+		tools.NewJobKillTool(jobs),
+		tools.NewJobListTool(jobs),
 		tools.NewDownloadTool(t.permissions, dir, nil),
 		tools.NewEditTool(t.lspManager, t.permissions, c.history, c.filetracker, dir),
 		tools.NewMultiEditTool(t.lspManager, t.permissions, c.history, c.filetracker, dir),
 		tools.NewFetchTool(t.permissions, dir, nil),
-		tools.NewGlobTool(dir, scoped.Tools.Glob),
-		tools.NewGrepTool(dir, scoped.Tools.Grep),
+		tools.NewGlobTool(t.permissions, dir, scoped.Tools.Glob),
+		tools.NewGrepTool(t.permissions, dir, scoped.Tools.Grep),
 		tools.NewLsTool(t.permissions, dir, scoped.Tools.Ls),
 		tools.NewTodosTool(c.sessions),
 		tools.NewViewTool(t.lspManager, t.permissions, c.filetracker, c.skillTracker, dir, scoped.Options.SkillsPaths...),
@@ -304,13 +302,13 @@ func (c *coordinator) buildDispatchTools(workerCfg config.Agent, t *DispatchTool
 		allTools = append(
 			allTools,
 			tools.NewDiagnosticsTool(t.lspManager),
-			tools.NewReferencesTool(t.lspManager),
+			tools.NewReferencesTool(t.lspManager, dir),
 			tools.NewLSPRestartTool(t.lspManager),
 			tools.NewSymbolsTool(t.lspManager),
-			tools.NewDefinitionTool(t.lspManager),
-			tools.NewCallHierarchyTool(t.lspManager),
-			tools.NewRenameTool(t.lspManager, t.permissions, c.history, c.filetracker),
-			tools.NewReplaceSymbolTool(t.lspManager, t.permissions, c.history, c.filetracker),
+			tools.NewDefinitionTool(t.lspManager, dir),
+			tools.NewCallHierarchyTool(t.lspManager, dir),
+			tools.NewRenameTool(t.lspManager, t.permissions, c.history, c.filetracker, dir),
+			tools.NewReplaceSymbolTool(t.lspManager, t.permissions, c.history, c.filetracker, dir),
 		)
 	}
 
@@ -342,15 +340,21 @@ func (c *coordinator) buildDispatchTools(workerCfg config.Agent, t *DispatchTool
 
 	// Dispatched agents fire the parent's PreToolUse hooks (#377): they
 	// carry bash, edit, multiedit, and write, so a hook that blocks a
-	// command must reach them too. Hooks come from the parent store —
-	// never the workspace's scoped config — and run with the parent's
-	// working directory as both cwd and projectDir, so hook commands
-	// resolve to the parent's trusted scripts, never a copy checked out
-	// at a model-chosen base. The payload carries the dispatched
-	// session's ID, which is what the hook sees.
-	var hookRunner *hooks.Runner
-	if preToolHooks := c.cfg.Config().Hooks[hooks.EventPreToolUse]; len(preToolHooks) > 0 {
-		hookRunner = hooks.NewRunner(preToolHooks, c.cfg.WorkingDir(), c.cfg.WorkingDir())
+	// command must reach them too. The coordinator's runner already
+	// reads the parent store and runs with the parent's working
+	// directory as both cwd and projectDir, so hook commands resolve to
+	// the parent's trusted scripts, never a copy checked out at a
+	// model-chosen base. A coordinator built without one (tests, or any
+	// caller that wires hooks straight into the store) gets a runner
+	// over the parent's PreToolUse hooks for the same reason: hooks come
+	// from the parent store, never the workspace's scoped config.
+	hookRunner := c.hookRunner
+	if hookRunner == nil {
+		if preToolHooks := c.cfg.Config().Hooks[hooks.EventPreToolUse]; len(preToolHooks) > 0 {
+			hookRunner = hooks.NewRunner(hooks.Static(map[string][]config.HookConfig{
+				hooks.EventPreToolUse: preToolHooks,
+			}), c.cfg.WorkingDir(), c.cfg.WorkingDir())
+		}
 	}
 
 	// Every dispatched tool call carries the workspace root on its

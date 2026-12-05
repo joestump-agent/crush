@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -14,6 +15,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/joestump-agent/a2tea/render"
 )
@@ -46,6 +48,17 @@ const (
 	refusalTagLabel = "REFUSED"
 	refusalTitle    = "Model refused to continue"
 	refusalDetails  = "The provider's safety classifier stopped this response before any usable content was produced. Rephrase the request, start a fresh session, or try a different model."
+)
+
+// Default copy for a truncated-response banner. As with refusals, the
+// agent persists only the FinishReasonMaxTokens reason and the TUI owns
+// the text, so a response that stops mid-sentence says why instead of
+// looking complete. The hint matters: raising max tokens is the one
+// thing the user can do about it.
+const (
+	truncatedTagLabel = "TRUNCATED"
+	truncatedTitle    = "Response cut off at the token limit"
+	truncatedDetails  = "The model reached its output token limit and stopped mid-response. Raise the model's max tokens to get the full answer, or retry with a narrower request."
 )
 
 // maxExpandedThinkingTailLines is the F5 tail-window cap. When the user
@@ -224,6 +237,15 @@ type AssistantMessageItem struct {
 	thinkingHashLen    int
 	thinkingHashSample string
 
+	// contentHash memoizes the FNV-64a hash of contentHashText, so one
+	// Render hashes the content once rather than once for the prefix
+	// cache key and again for the content section. Holding the hashed
+	// string keeps the comparison exact: equal strings that share their
+	// backing array compare in O(1).
+	contentHash      uint64
+	contentHashText  string
+	contentHashValid bool
+
 	// Per-section render caches. Splitting these out means content
 	// streaming does not invalidate the (often expensive) thinking
 	// render, and vice versa.
@@ -297,18 +319,24 @@ func NewAssistantMessageItem(sty *styles.Styles, message *message.Message) Messa
 		sty:                      sty,
 	}
 
-	a.anim = anim.New(anim.Settings{
-		ID:          a.ID(),
-		Size:        15,
-		GradColorA:  sty.WorkingGradFromColor,
-		GradColorB:  sty.WorkingGradToColor,
-		LabelColor:  sty.WorkingLabelColor,
-		CycleColors: true,
-		Suffix: func() string {
-			return common.Elapsed()
-		},
-		SuffixColor: sty.WorkingTimerColor,
-	})
+	// Summary messages are generated outside a regular turn, so the turn
+	// timer is not active while they stream; give them their own elapsed
+	// timer anchored at item creation instead.
+	if message.IsSummaryMessage {
+		startedAt := time.Now()
+		a.anim = anim.New(anim.Settings{
+			ID:          a.ID(),
+			Size:        15,
+			GradColorA:  sty.WorkingGradFromColor,
+			GradColorB:  sty.WorkingGradToColor,
+			LabelColor:  sty.WorkingLabelColor,
+			CycleColors: true,
+			Suffix:      func() string { return common.FormatDuration(common.ElapsedSince(startedAt, time.Now())) },
+			SuffixColor: sty.WorkingTimerColor,
+		})
+	} else {
+		a.anim = newTurnAnim(sty, a.ID(), message.SessionID)
+	}
 	return a
 }
 
@@ -320,7 +348,7 @@ func (a *AssistantMessageItem) Spinning() bool {
 // restyleAnim implements [animRestyler].
 func (a *AssistantMessageItem) restyleAnim() {
 	a.anim.SetColors(
-		a.sty.WorkingLabelColor,
+		a.sty.ThinkingLabelColor,
 		a.sty.WorkingGradFromColor,
 		a.sty.WorkingGradToColor,
 		a.sty.WorkingTimerColor,
@@ -394,18 +422,11 @@ func (a *AssistantMessageItem) Render(width int) string {
 			return cached
 		}
 	}
-	focused := a.sty.Messages.AssistantFocused.Render()
-	blurred := a.sty.Messages.AssistantBlurred.Render()
-	rendered := a.RawRender(width)
-	lines := strings.Split(rendered, "\n")
-	for i, line := range lines {
-		if a.focused {
-			lines[i] = focused + line
-		} else {
-			lines[i] = blurred + line
-		}
+	prefix := a.sty.Messages.AssistantBlurred.Render()
+	if a.focused {
+		prefix = a.sty.Messages.AssistantFocused.Render()
 	}
-	out := strings.Join(lines, "\n")
+	out := prefixLines(a.RawRender(width), prefix)
 	if useCache {
 		a.setCachedPrefixedRender(out, width, key)
 	}
@@ -498,7 +519,10 @@ func (a *AssistantMessageItem) renderMessageContent(width int) (string, int) {
 				break
 			}
 			banner = a.sty.Messages.AssistantCanceled.Render("Canceled")
-		case a.message.IsErrorLike():
+		case a.message.IsErrorLike(), a.message.IsTruncated():
+			// ERROR, REFUSED and TRUNCATED all render through the same
+			// banner section: a tag, a one-line title, and the details
+			// the finish part carries (or the TUI's defaults).
 			banner = a.cachedError(width)
 		}
 		if banner != "" {
@@ -630,7 +654,18 @@ func (a *AssistantMessageItem) contentKey() (uint64, uint64) {
 	if a.planStreaming() {
 		extra |= 2
 	}
-	return fnv64(a.message.Content().Text), extra
+	return a.contentHashOf(a.message.Content().Text), extra
+}
+
+// contentHashOf returns the FNV-64a hash of text, reusing the last result
+// when text is the string that was hashed last.
+func (a *AssistantMessageItem) contentHashOf(text string) uint64 {
+	if !a.contentHashValid || text != a.contentHashText {
+		a.contentHash = fnv64(text)
+		a.contentHashText = text
+		a.contentHashValid = true
+	}
+	return a.contentHash
 }
 
 // SetPlanAgent flags this item as plan-agent output (or clears the
@@ -653,10 +688,10 @@ func (a *AssistantMessageItem) planStreaming() bool {
 }
 
 // errorKey returns the (srcHash, extra) cache key components for the
-// error / refusal section. Returns (0, 0) when no error-like finish
-// is present so the cache stays a no-op for normal messages.
+// error / refusal / truncation section. Returns (0, 0) when no banner
+// finish is present so the cache stays a no-op for normal messages.
 func (a *AssistantMessageItem) errorKey() (uint64, uint64) {
-	if !a.message.IsFinished() || !a.message.IsErrorLike() {
+	if !a.message.IsFinished() || (!a.message.IsErrorLike() && !a.message.IsTruncated()) {
 		return 0, 0
 	}
 	finishPart := a.message.FinishPart()
@@ -678,37 +713,76 @@ func (a *AssistantMessageItem) cachedThinking(width int) string {
 	srcHash, extra := a.thinkingKey()
 	if a.thinkingSec.hit(width, srcHash, extra) {
 		a.thinkingBoxHeight = a.thinkingSec.aux
-		return a.thinkingSec.out
+	} else {
+		out := a.renderThinking(a.message.ReasoningContent().Thinking, width)
+		a.thinkingSec.store(width, srcHash, extra, out, a.thinkingBoxHeight)
 	}
-	out := a.renderThinking(a.message.ReasoningContent().Thinking, width)
-	a.thinkingSec.store(width, srcHash, extra, out, a.thinkingBoxHeight)
-	return out
+	if a.thinkingSettled() {
+		// The thinking can no longer change, so every later miss is a
+		// width, view-mode or theme change, and each of those renders
+		// in full anyway. Drop the streaming cache: it holds a full
+		// render of the whole trace, which the collapsed box never
+		// shows.
+		a.streamingThinking.Reset()
+	}
+	return a.thinkingSec.out
+}
+
+// thinkingSettled reports whether the thinking section's cache key can
+// no longer change on its own: the message is finished and the thinking
+// duration is fixed rather than measured against the current time.
+func (a *AssistantMessageItem) thinkingSettled() bool {
+	if !a.message.IsFinished() {
+		return false
+	}
+	rc := a.message.ReasoningContent()
+	return rc.StartedAt == 0 || rc.FinishedAt != 0
 }
 
 // cachedContent returns the rendered content section.
 func (a *AssistantMessageItem) cachedContent(width int) string {
 	srcHash, extra := a.contentKey()
 	// A live A2UI surface renders from mutable model state (focus ring,
-	// edited values) that the content hash cannot see — bypass the cache
+	// edited values) that the content hash cannot see: bypass the cache
 	// while one is present so interaction is never served a frozen frame.
 	// Pure-text messages keep the cache (#44).
-	if !a.hasLiveA2UISurfaces() && a.contentSec.hit(width, srcHash, extra) {
-		return a.contentSec.out
+	if a.hasLiveA2UISurfaces() {
+		return a.renderContent(width)
 	}
+	if !a.contentSec.hit(width, srcHash, extra) {
+		out := a.renderContent(width)
+		// Rendering may have built a live surface (the reply carries an
+		// A2UI document); re-check before caching, so a frame that holds
+		// one is never stored.
+		if a.hasLiveA2UISurfaces() {
+			return out
+		}
+		a.contentSec.store(width, srcHash, extra, out, 0)
+	}
+	if a.message.IsFinished() {
+		// A finished message's content no longer changes, so later
+		// misses render in full anyway. Drop the streaming caches and
+		// the stable-prefix render they hold.
+		a.streamingContent.Reset()
+		a.streamingPlan.Reset()
+	}
+	return a.contentSec.out
+}
+
+// renderContent renders the content section without consulting its cache.
+func (a *AssistantMessageItem) renderContent(width int) string {
 	text := a.message.Content().Text
 	// In plan mode the agent ends its final plan with a sentinel marker.
 	// Hide the end plan marker and wrap the message in a background "card" so
 	// the plan stands out from regular assistant replies. Mirrors the
 	// ThinkingBox treatment.
-	//
 	// Plan cases come first: a plan card and an A2UI surface are mutually
 	// exclusive renders, and the plan branches drop any surfaces held from
 	// an earlier render so a stale one cannot outlive the switch.
-	var out string
 	switch {
 	case common.PlanReadyMarkerPresent(text):
 		a.dropA2UISurfaces()
-		out = a.renderPlanCard(common.StripPlanMarkers(text), width)
+		return a.renderPlanCard(common.StripPlanMarkers(text), width)
 	case a.planStreaming() && common.PlanStartMarkerPresent(text):
 		// While the plan streams, draw the card as an open box: top
 		// and side borders only. The bottom border closes once the
@@ -716,25 +790,20 @@ func (a *AssistantMessageItem) cachedContent(width int) string {
 		// card so intermediate exploratory replies in plan mode never
 		// grow a border.
 		a.dropA2UISurfaces()
-		out = a.renderPlanCardStreaming(common.StripPlanMarkers(text), width)
+		return a.renderPlanCardStreaming(common.StripPlanMarkers(text), width)
 	case contentHasA2UI(text):
-		// The reply carries an A2UI document — route it through a2tea instead
-		// of rendering the raw JSON as a markdown code block.
-		out = a.renderContentWithA2UI(text, width, a.message.IsFinished())
+		// The reply carries an A2UI document: route it through a2tea
+		// instead of rendering the raw JSON as a markdown code block.
+		return a.renderContentWithA2UI(text, width, a.message.IsFinished())
 	case a.message.IsFinished() && contentHasUnclosedA2UI(text):
 		// Generation was truncated mid-block: an <a2ui-json> tag never got
 		// its closing partner. Show the alert instead of raw partial JSON.
 		a.dropA2UISurfaces()
-		out = a.renderTruncatedA2UI(text, width)
+		return a.renderTruncatedA2UI(text, width)
 	default:
 		a.dropA2UISurfaces()
-		out = a.renderMarkdown(common.StripPlanMarkers(text), width)
+		return a.renderMarkdown(common.StripPlanMarkers(text), width)
 	}
-	if a.hasLiveA2UISurfaces() {
-		return out
-	}
-	a.contentSec.store(width, srcHash, extra, out, 0)
-	return out
 }
 
 // renderPlanCard renders the final plan message as a full-width bordered
@@ -779,14 +848,107 @@ func renderPlanBox(style lipgloss.Style, content string, width int, closed bool)
 		style = style.BorderBottom(false)
 	}
 	lines := strings.Split(strings.TrimSpace(content), "\n")
+	needsCellLayout := false
 	for i, line := range lines {
-		lines[i] = ansi.Truncate(line, innerWidth, "")
+		graphemeWidth := ansi.StringWidth(line)
+		needsCellLayout = needsCellLayout || graphemeWidth != ansi.WcWidth.StringWidth(line)
+		if graphemeWidth > innerWidth {
+			// Keep the existing clipping of intentionally overlong lines.
+			lines[i] = ansi.WcWidth.Truncate(line, innerWidth, "")
+		}
 	}
-	// In lipgloss v2 Width is the total box width: border and padding live
-	// inside it, so the content area ends up Width minus the frame. Glamour
-	// already wrapped at innerWidth (width minus the frame), so size the box
-	// to the full width or every line gets re-wrapped narrower.
-	return style.Width(max(1, width)).Render(strings.Join(lines, "\n"))
+	content = strings.Join(lines, "\n")
+	if !needsCellLayout {
+		// In lipgloss v2 Width is the total box width: border and padding live
+		// inside it, so the content area ends up Width minus the frame. Glamour
+		// already wrapped at innerWidth (width minus the frame), so size the box
+		// to the full width or every line gets re-wrapped narrower.
+		return style.Width(max(1, width)).Render(content)
+	}
+
+	// Lay the text out in cells with the UI's widths, re-wrap the lines that
+	// no longer fit, and splice the rows into an empty frame so lipgloss
+	// never measures them by grapheme width.
+	canvasWidth := 1
+	for _, line := range lines {
+		canvasWidth = max(canvasWidth, ansi.WcWidth.StringWidth(line))
+	}
+	canvas := uv.NewScreenBuffer(canvasWidth, len(lines))
+	uv.NewStyledString(content).Draw(canvas, canvas.Bounds())
+	var rows []uv.Line
+	for _, line := range canvas.Lines {
+		rows = append(rows, wrapPlanLine(line, innerWidth)...)
+	}
+	frame := style.Width(max(1, width)).Render(strings.Repeat("\n", len(rows)-1))
+	frameLines := strings.Split(frame, "\n")
+	frameWidth := lipgloss.Width(frame)
+	left := style.GetBorderLeftSize() + style.GetPaddingLeft()
+	top := style.GetBorderTopSize() + style.GetPaddingTop()
+	for i, row := range rows {
+		rowWidth := 0
+		for j := range row {
+			rowWidth += row[j].Width
+			if row[j].Width > 0 && row[j].Style.Fg == nil {
+				row[j].Style.Fg = style.GetForeground()
+			}
+		}
+		frameRow := frameLines[top+i]
+		frameLines[top+i] = ansi.Cut(frameRow, 0, left) + row.Render() +
+			strings.Repeat(" ", innerWidth-rowWidth) +
+			ansi.Cut(frameRow, left+innerWidth, frameWidth)
+	}
+	return strings.Join(frameLines, "\n")
+}
+
+// wrapPlanLine fits a line of cells to width the way glamour wraps: it
+// breaks at the last space that fits, and starts each added row with the
+// line's indent (leading spaces and blockquote bars), so list items and
+// quotes stay aligned. Padding past the edge is dropped, and so is a
+// cluster too wide for any row, without losing the text after it.
+func wrapPlanLine(line uv.Line, width int) []uv.Line {
+	lineWidth := 0
+	for _, c := range line {
+		lineWidth += c.Width
+	}
+	for lineWidth > width && len(line) > 0 && line[len(line)-1].Content == " " {
+		line = line[:len(line)-1]
+		lineWidth--
+	}
+	if lineWidth <= width {
+		return []uv.Line{line}
+	}
+
+	indent := 0
+	for indent < len(line) && (line[indent].Content == " " || line[indent].Content == "│") {
+		indent++
+	}
+	var rows []uv.Line
+	row := append(uv.Line(nil), line[:indent]...)
+	rowWidth := indent
+	// The last space in the row, and the row's width up to it.
+	space, spaceWidth := -1, 0
+	for _, c := range line[indent:] {
+		if c.Width > width-indent {
+			continue
+		}
+		for rowWidth+c.Width > width {
+			next := append(uv.Line(nil), line[:indent]...)
+			nextWidth := indent
+			if space >= 0 {
+				next = append(next, row[space+1:]...)
+				nextWidth += rowWidth - spaceWidth - 1
+				row = row[:space]
+			}
+			rows = append(rows, row)
+			row, rowWidth, space = next, nextWidth, -1
+		}
+		if c.Content == " " {
+			space, spaceWidth = len(row), rowWidth
+		}
+		row = append(row, c)
+		rowWidth += c.Width
+	}
+	return append(rows, row)
 }
 
 // planBoxLayout returns a style and content width whose combined horizontal
@@ -906,16 +1068,21 @@ func (a *AssistantMessageItem) renderSpinning() string {
 	return a.anim.Render()
 }
 
-// renderError renders an error or provider-refusal banner.
+// renderError renders an error, provider-refusal, or truncation banner.
 func (a *AssistantMessageItem) renderError(width int) string {
 	finishPart := a.message.FinishPart()
 	tagLabel := "ERROR"
 	titleText := finishPart.Message
 	detailsText := finishPart.Details
-	if finishPart.Reason == message.FinishReasonContentFilter {
+	switch finishPart.Reason {
+	case message.FinishReasonContentFilter:
 		tagLabel = refusalTagLabel
 		titleText = cmp.Or(titleText, refusalTitle)
 		detailsText = cmp.Or(detailsText, refusalDetails)
+	case message.FinishReasonMaxTokens:
+		tagLabel = truncatedTagLabel
+		titleText = cmp.Or(titleText, truncatedTitle)
+		detailsText = cmp.Or(detailsText, truncatedDetails)
 	}
 	errTag := a.sty.Messages.ErrorTag.Render(tagLabel)
 	truncated := ansi.Truncate(titleText, width-2-lipgloss.Width(errTag), "...")
@@ -957,19 +1124,9 @@ func (a *AssistantMessageItem) SetMessage(msg *message.Message) {
 	// update.
 }
 
-// Finished implements list.Item. The assistant message is freezable
-// once the message reports IsFinished() and is no longer spinning
-// (no animation frame remains pending). Streaming tail animation is
-// caught by isSpinning, so freezing only kicks in once the turn is
-// fully terminal. The list cache invalidates the entry on the next
-// version bump if anything (focus, highlight, expansion) changes.
-func (a *AssistantMessageItem) Finished() bool {
-	return a.message.IsFinished() && !a.isSpinning()
-}
-
 // clearCache drops every cached render for this item, including the
 // per-section caches. Shadows the embedded cachedMessageItem.clearCache
-// so ClearItemCaches (style change) wipes the section caches too.
+// so ClearItemCache (style change) wipes the section caches too.
 // F8: also drop the streaming-markdown stable-prefix cache because
 // the cached glamour render embeds the OLD style's ANSI sequences
 // and is no longer visually consistent with the new style.
@@ -993,6 +1150,9 @@ func (a *AssistantMessageItem) clearCache() {
 	a.thinkingHash = 0
 	a.thinkingHashLen = 0
 	a.thinkingHashSample = ""
+	a.contentHash = 0
+	a.contentHashText = ""
+	a.contentHashValid = false
 }
 
 // ToggleExpanded advances the F5 thinking view-mode cycle and returns

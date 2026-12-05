@@ -181,10 +181,10 @@ func (k *dispatchKill) Killed() <-chan struct{} { return k.killed() }
 // Reason implements [RunKill].
 func (k *dispatchKill) Reason() string { return k.current() }
 
-// dispatchedAgent is the agent one dispatch runs, plus the model and
+// dispatchAgent is the agent one dispatch runs, plus the model and
 // provider config its Run call needs — the same call shaping runSubAgent
 // applies to a sub-agent's turn.
-type dispatchedAgent struct {
+type dispatchAgent struct {
 	agent       SessionAgent
 	model       Model
 	providerCfg config.ProviderConfig
@@ -305,8 +305,8 @@ type dispatchRun struct {
 // registerLiveDispatch records a running dispatch (#371). The map is
 // lazily created: tests construct the coordinator struct directly.
 func (c *coordinator) registerLiveDispatch(id string, live *liveDispatch) {
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	c.liveDispatchMu.Lock()
+	defer c.liveDispatchMu.Unlock()
 	if c.liveDispatches == nil {
 		c.liveDispatches = make(map[string]*liveDispatch)
 	}
@@ -317,8 +317,8 @@ func (c *coordinator) registerLiveDispatch(id string, live *liveDispatch) {
 // record, and close done so waiters observe the teardown. Unknown IDs (a
 // dispatch that never registered, or a second teardown) are a no-op.
 func (c *coordinator) teardownLiveDispatch(id string) {
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	c.liveDispatchMu.Lock()
+	defer c.liveDispatchMu.Unlock()
 	live, ok := c.liveDispatches[id]
 	if !ok {
 		return
@@ -346,12 +346,12 @@ func (c *coordinator) cancelDispatchesForShutdown() {
 		id   string
 		live *liveDispatch
 	}
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	targets := make([]shutdownTarget, 0, len(c.liveDispatches))
 	for id, live := range c.liveDispatches {
 		targets = append(targets, shutdownTarget{id: id, live: live})
 	}
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	if len(targets) == 0 {
 		return
 	}
@@ -418,8 +418,8 @@ waitLoop:
 // the cap. It reports whether the slot was reserved, and how many
 // dispatches hold slots when the cap refused.
 func (c *coordinator) reserveDispatchSlot() (bool, int) {
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	c.liveDispatchMu.Lock()
+	defer c.liveDispatchMu.Unlock()
 	limit := c.cfg.Config().Options.GetDispatchMaxConcurrent()
 	if c.dispatchSlots >= limit {
 		return false, c.dispatchSlots
@@ -434,8 +434,8 @@ func (c *coordinator) reserveDispatchSlot() (bool, int) {
 // keeps a spurious release from drifting the counter negative and
 // silently raising the cap.
 func (c *coordinator) releaseDispatchSlot() {
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	c.liveDispatchMu.Lock()
+	defer c.liveDispatchMu.Unlock()
 	if c.dispatchSlots > 0 {
 		c.dispatchSlots--
 	}
@@ -623,7 +623,8 @@ func (c *coordinator) dispatchTool() fantasy.AgentTool {
 			if modelType != "" && agentCfg.ModelRef != nil {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
 					"agent %q pins model %s/%s; omit model",
-					agentCfg.ID, agentCfg.ModelRef.Provider, agentCfg.ModelRef.Model)), nil
+					agentCfg.ID, agentCfg.ModelRef.Provider, agentCfg.ModelRef.Model,
+				)), nil
 			}
 
 			sessionID := tools.GetSessionFromContext(ctx)
@@ -667,7 +668,8 @@ func (c *coordinator) dispatchTool() fantasy.AgentTool {
 				limit := c.cfg.Config().Options.GetDispatchMaxConcurrent()
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
 					"dispatch at capacity: %d agents are already running (dispatch.max_concurrent=%d); wait for one to finish or cancel one",
-					running, limit)), nil
+					running, limit,
+				)), nil
 			}
 
 			// Provision, bootstrap, and build while the tool call is
@@ -899,12 +901,7 @@ func (c *coordinator) dispatchEnforcement(agentCfg config.Agent) config.TodoEnfo
 // dispatch context: git status, context files, skills), and the
 // workspace-rooted toolchain's tools. The definition is the one the
 // dispatch chose (#433): opts.AgentID, else the worker.
-func (c *coordinator) buildDispatchedAgent(ctx context.Context, opts dispatchAgentOptions) (*dispatchedAgent, error) {
-	large, small, err := c.buildAgentModels(ctx, true)
-	if err != nil {
-		return nil, err
-	}
-
+func (c *coordinator) buildDispatchedAgent(ctx context.Context, opts dispatchAgentOptions) (*dispatchAgent, error) {
 	agentID := opts.AgentID
 	if agentID == "" {
 		agentID = config.AgentWorker
@@ -923,9 +920,10 @@ func (c *coordinator) buildDispatchedAgent(ctx context.Context, opts dispatchAge
 	if opts.ModelType != "" && agentCfg.ModelRef == nil {
 		agentCfg.Model = opts.ModelType
 	}
-	model, err := c.agentModel(ctx, agentCfg, large, small, true)
-	if err != nil {
-		return nil, err
+	models := c.definitionModels(agentCfg, true)()
+	model, small := models.Large, models.Small
+	if model.Model == nil {
+		return nil, errModelNotFound
 	}
 
 	providerCfg, ok := c.cfg.Config().Providers.Get(model.ModelCfg.Provider)
@@ -936,11 +934,11 @@ func (c *coordinator) buildDispatchedAgent(ctx context.Context, opts dispatchAge
 	// The dispatched prompt renders from the chosen definition (#433):
 	// builtin:dispatch by default, the definition's file: template when
 	// it names one, against the scoped workspace store. Its context
-	// files (AGENTS.md, CRUSH.md, …) come from the parent's checkout,
+	// files (AGENTS.md, CRUSH.md, ...) come from the parent's checkout,
 	// never the worktree (#561): the model chooses the base revision, so
 	// a context file committed there is as untrusted as its .crushrc,
 	// and #374 already keeps that out of the dispatched config. The
-	// dispatch's requested skills narrow the definition's set — a
+	// dispatch's requested skills narrow the definition's set, a
 	// dispatch asks for fewer skills, never more.
 	promptOpts := []prompt.Option{
 		prompt.WithWorkingDir(opts.Toolchain.WorkingDir()),
@@ -967,35 +965,37 @@ func (c *coordinator) buildDispatchedAgent(ctx context.Context, opts dispatchAge
 		return nil, fmt.Errorf("render dispatch system prompt: %w", err)
 	}
 
-	// Prompt and tools are known at construction, so the agent's
-	// readiness latch is satisfied immediately (newSessionAgent) — no
-	// build-time goroutines to wait for. The todo enforcement ladder
-	// (#315) resolves from the chosen dispatch agent definition (#402):
-	// its todos and kill blocks over the global options.
-	agent := newSessionAgent(SessionAgentOptions{
-		LargeModel:           model,
-		SmallModel:           small,
-		SystemPromptPrefix:   providerCfg.SystemPromptPrefix,
+	// Prompt and tools are known at construction, so the agent is ready
+	// from its first turn. The todo enforcement ladder (#315) resolves
+	// from the chosen dispatch agent definition (#402): its todos and
+	// kill blocks over the global options.
+	agent := NewSessionAgent(SessionAgentOptions{
+		Models: func() ModelSet {
+			return ModelSet{Large: model, Small: small}
+		},
 		SystemPrompt:         rendered,
 		IsSubAgent:           true,
 		DisableAutoSummarize: c.cfg.Config().Options.DisableAutoSummarize,
-		IsYolo:               c.permissions.SkipRequests(),
 		Sessions:             c.sessions,
 		Messages:             c.messages,
+		Permissions:          opts.Toolchain.Permissions(),
 		Cfg:                  opts.Toolchain.Config(),
+		Prompts:              c.promptTexts,
 		Tools:                opts.Toolchain.Tools(),
 		Notify:               c.notify,
 		RunComplete:          c.runComplete,
+		Hooks:                c.hookRunner,
+		titles:               &c.titles,
 		TodoEnforcement:      c.dispatchEnforcement(agentCfg),
 		// The dispatched agent is the one agent whose run may be killed
 		// (#316): the observers hand the reasons to the coordinator's kill
-		// state so the terminal result carries them — the ladder's
+		// state so the terminal result carries them, the ladder's
 		// escalation and the loop-detection stop alike (#343).
 		TodoKill: opts.TodoKill,
 		LoopStop: opts.LoopStop,
 	})
 
-	return &dispatchedAgent{agent: agent, model: model, providerCfg: providerCfg}, nil
+	return &dispatchAgent{agent: agent, model: model, providerCfg: providerCfg}, nil
 }
 
 // startDispatchRun starts one dispatch's background run. Tests install
@@ -1252,14 +1252,15 @@ func (c *coordinator) assembleTerminalOutcome(ctx context.Context, run dispatchR
 	return c.assembleDispatchResult(ctx, run, natural)
 }
 
-// killDispatchSessionJobs kills the run's background jobs — the ones its
-// bash calls tagged with the dispatch session's ID — and logs how many
-// it killed at Debug when non-zero. The main agent's jobs carry the main
-// session's ID, as do other dispatches', so only this run's jobs are
+// killDispatchSessionJobs kills the run's background jobs, the ones its
+// bash calls started under the dispatch toolchain's ownership, and logs
+// how many it killed at Debug when non-zero. The main agent's jobs carry
+// its own scope, as do other dispatches', so only this run's jobs are
 // touched (#385).
 func (c *coordinator) killDispatchSessionJobs(ctx context.Context, run dispatchRun) {
-	killed := shell.GetBackgroundShellManager().KillSession(ctx, run.sessionID)
-	if killed > 0 {
+	before := len(shell.GetBackgroundShellManager().List())
+	shell.GetBackgroundShellManager().KillOwned(ctx, run.toolchain)
+	if killed := before - len(shell.GetBackgroundShellManager().List()); killed > 0 {
 		slog.Debug("Killed dispatch background jobs", "dispatch_id", run.entry.ID, "session_id", run.sessionID, "killed", killed)
 	}
 }
@@ -1517,12 +1518,12 @@ func (c *coordinator) deliverDispatchResult(ctx context.Context, parentSessionID
 		slog.Debug("Dispatch result delivery skipped: shutting down", "parent_session", parentSessionID, "dispatch_id", terminal.DispatchID)
 		return
 	}
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	if c.pendingResults == nil {
 		c.pendingResults = make(map[string][]dispatch.DispatchResult)
 	}
 	c.pendingResults[parentSessionID] = append(c.pendingResults[parentSessionID], terminal)
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	c.flushPendingResults(parentSessionID)
 }
 
@@ -1554,25 +1555,25 @@ func (c *coordinator) flushPendingResults(parentSessionID string) {
 		// the process exit disposes of them (#355 owns persistence).
 		return
 	}
-	if agent.IsSessionBusy(parentSessionID) {
+	if agent.HasPendingWork(parentSessionID) {
 		// Busy: the next run end on this session re-arms the flush.
 		return
 	}
 	if _, err := c.sessions.Get(context.Background(), parentSessionID); err != nil {
-		c.dispatchMu.Lock()
+		c.liveDispatchMu.Lock()
 		pending := c.pendingResults[parentSessionID]
 		delete(c.pendingResults, parentSessionID)
-		c.dispatchMu.Unlock()
+		c.liveDispatchMu.Unlock()
 		for _, terminal := range pending {
 			slog.Debug("Pending dispatch result dropped: parent session is gone", "parent_session", parentSessionID, "dispatch_id", terminal.DispatchID)
 		}
 		return
 	}
 
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	pending := c.pendingResults[parentSessionID]
 	delete(c.pendingResults, parentSessionID)
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	if len(pending) == 0 {
 		return
 	}
@@ -1631,7 +1632,7 @@ func (c *coordinator) flushPendingResults(parentSessionID string) {
 		runCtx := message.WithHiddenUserMessage(
 			WithRunID(withDeliveryConsumed(WithSystemDelivery(context.WithoutCancel(context.Background())), onConsumed), ""),
 		)
-		result, err := c.run(runCtx, nil, parentSessionID, prompt.String())
+		result, err := c.run(runCtx, nil, nil, parentSessionID, prompt.String())
 		switch {
 		case err == nil && result != nil:
 			// Delivered: stamp the durable records (#355) so a restart
@@ -1643,12 +1644,12 @@ func (c *coordinator) flushPendingResults(parentSessionID string) {
 			// OnConsumed verdict owns the stamp.
 		default:
 			slog.Error("Dispatch result delivery failed; pended for retry", "parent_session", parentSessionID, "error", err)
-			c.dispatchMu.Lock()
+			c.liveDispatchMu.Lock()
 			if c.pendingResults == nil {
 				c.pendingResults = make(map[string][]dispatch.DispatchResult)
 			}
 			c.pendingResults[parentSessionID] = append(c.pendingResults[parentSessionID], pending...)
-			c.dispatchMu.Unlock()
+			c.liveDispatchMu.Unlock()
 			// The run-end hook that fires inside c.run raced this
 			// re-pend; arm the flush again so the retry is not lost
 			// until the next unrelated run end. A busy parent no-ops.
@@ -1669,9 +1670,9 @@ func (c *coordinator) flushPendingResults(parentSessionID string) {
 // has already seen. A no-op without records wired; a failed stamp is
 // logged and leaves that record for the next startup's reconcile.
 func (c *coordinator) recordDelivered(delivered []dispatch.DispatchResult) {
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	records := c.dispatchRecords
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	if records == nil {
 		return
 	}
@@ -1689,8 +1690,8 @@ func (c *coordinator) recordDelivered(delivered []dispatch.DispatchResult) {
 // ran. NewCoordinator creates it eagerly; the nil branch covers tests
 // that construct the coordinator struct directly.
 func (c *coordinator) dispatchRegistry() *dispatch.AgentRegistry {
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	c.liveDispatchMu.Lock()
+	defer c.liveDispatchMu.Unlock()
 	if c.dispatchReg == nil {
 		c.dispatchReg = dispatch.NewAgentRegistry()
 	}
@@ -1707,8 +1708,8 @@ func (c *coordinator) dispatchRegistry() *dispatch.AgentRegistry {
 // once and sunk to every configured sink (the agent block now, #174's
 // A2A bridge later).
 func (c *coordinator) dispatchWorkspaceProvider() (*dispatch.GitWorktreeProvider, error) {
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	c.liveDispatchMu.Lock()
+	defer c.liveDispatchMu.Unlock()
 	if c.dispatchProvider == nil && c.dispatchProviderErr == nil {
 		// Worktrees live under the data directory, never beside the
 		// working directory: a launch from a repo subdirectory must not
@@ -1739,13 +1740,13 @@ func (c *coordinator) dispatchWorkspaceProvider() (*dispatch.GitWorktreeProvider
 // one, but never creates the git provider whose first creation used to
 // start it.
 func (c *coordinator) startDispatchCollector() {
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	c.liveDispatchMu.Lock()
+	defer c.liveDispatchMu.Unlock()
 	c.startDispatchCollectorLocked()
 }
 
 // startDispatchCollectorLocked starts the todo collector on first use.
-// c.dispatchMu must be held.
+// c.liveDispatchMu must be held.
 func (c *coordinator) startDispatchCollectorLocked() {
 	if c.dispatchCollector != nil {
 		return
@@ -1779,9 +1780,9 @@ func (c *coordinator) startDispatchCollectorLocked() {
 // from the app at startup, after a2a.ReconcileOrphanedTasks and before
 // the UI loads sessions.
 func (c *coordinator) ReconcileDispatchDeliveries(ctx context.Context) {
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	records := c.dispatchRecords
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	if records == nil {
 		return
 	}
@@ -1815,9 +1816,9 @@ func (c *coordinator) ReconcileDispatchDeliveries(ctx context.Context) {
 // called from App.Shutdown on the live coordinator context, bounded by
 // dispatchSweepTimeout so a wedged worktree cannot hang shutdown.
 func (c *coordinator) ReleaseDispatches(ctx context.Context) {
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	provider := c.dispatchProvider
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	if provider == nil {
 		return
 	}
@@ -1842,9 +1843,9 @@ func (c *coordinator) sweepDispatchOnDone(ctx context.Context) {
 // sweepDispatch runs the session-end release on a fresh, bounded
 // context: the coordinator's own is already done.
 func (c *coordinator) sweepDispatch() {
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	provider := c.dispatchProvider
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	if provider == nil {
 		return
 	}
@@ -1875,7 +1876,7 @@ func missingSkills(store *config.ConfigStore, requested []string) []string {
 	if len(requested) == 0 {
 		return nil
 	}
-	all, _ := discoverSkills(store)
+	all := discoverSkills(store).AllSkills()
 	known := make(map[string]struct{}, len(all))
 	for _, s := range all {
 		known[s.Name] = struct{}{}

@@ -53,9 +53,11 @@ func (f *fakeQuestionService) Ask(ctx context.Context, req question.Request) ([]
 	}
 }
 
-func (f *fakeQuestionService) Answer([]question.Answer) bool { return false }
+func (f *fakeQuestionService) Answer(string, []question.Answer) bool { return false }
 
-func (f *fakeQuestionService) Cancel() bool { return false }
+func (f *fakeQuestionService) Cancel(string) bool { return false }
+
+func (f *fakeQuestionService) Pending() []question.Request { return nil }
 
 // requests returns a copy of the requests Ask received.
 func (f *fakeQuestionService) requests() []question.Request {
@@ -95,7 +97,7 @@ func TestDispatchToolchainQuestionToolFollowsInteractive(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := newDispatchTestCoordinator(t, testEnv(t))
+			c := newDispatchCoordinator(t, testEnv(t))
 			c.interactive = tt.interactive
 			c.cfg.Config().Options.DisabledTools = tt.disabled
 

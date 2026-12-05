@@ -8,11 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
-
-	a2ui "github.com/tmc/a2ui"
 
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/filepathext"
@@ -20,20 +19,39 @@ import (
 	"github.com/charmbracelet/crush/internal/home"
 	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/charmbracelet/crush/internal/skills"
+	a2ui "github.com/tmc/a2ui"
 )
 
 // Prompt represents a template-based prompt generator.
 type Prompt struct {
-	name         string
-	template     string
-	now          func() time.Time
-	platform     string
-	workingDir   string
+	name       string
+	template   *template.Template
+	now        func() time.Time
+	platform   string
+	workingDir string
+	canWrite   bool
+	toolNames  []string
+
+	// contextRoot, skillFilter and contextPaths let a caller build the
+	// same template for a different root (#561): a dispatched agent runs
+	// in its own workspace and may see only its definition's skills and
+	// context paths. a2ui and scheduling switch the coder-only template
+	// sections on.
 	contextRoot  string
 	skillFilter  []string
 	contextPaths []string
 	a2ui         bool
 	scheduling   bool
+
+	// needsGitStatus reports whether the template mentions GitStatus.
+	// Collecting it spawns git twice, and prompts such as the task
+	// subagent's are rebuilt on every turn without ever rendering it.
+	needsGitStatus bool
+
+	// skillOverrides fetches the repository-scoped skill toggle state at
+	// Build time: which skills the repository disabled and which it
+	// re-enabled over the config. Nil means no overrides.
+	skillOverrides func(ctx context.Context) (disabled, enabled []string)
 }
 
 type PromptDat struct {
@@ -44,14 +62,28 @@ type PromptDat struct {
 	IsGitRepo          bool
 	Platform           string
 	Date               string
-	Time               string
 	GitStatus          string
 	ContextFiles       []ContextFile
 	GlobalContextFiles []ContextFile
 	AvailSkillXML      string
+	Time               string
 	A2UI               bool
 	A2UIVersion        string
 	Scheduling         bool
+	CanWrite           bool
+	// ToolNames are the tools the agent is actually given, which is not
+	// always its whole configured set: some tools depend on the run mode.
+	ToolNames []string
+}
+
+// HasTool reports whether the agent is given the named tool.
+func (d PromptDat) HasTool(name string) bool {
+	return slices.Contains(d.ToolNames, name)
+}
+
+// Tools returns the subset of names the agent is given, in the order asked.
+func (d PromptDat) Tools(names ...string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(name string) bool { return !d.HasTool(name) })
 }
 
 type ContextFile struct {
@@ -73,67 +105,36 @@ func WithPlatform(platform string) Option {
 	}
 }
 
-func WithWorkingDir(workingDir string) Option {
-	return func(p *Prompt) {
-		p.workingDir = workingDir
-	}
-}
-
-// WithSkills restricts the available-skills section of the rendered
-// prompt to the named skills. The default (nil or empty) includes every
-// discovered skill. Dispatched agents take their skill set per dispatch
-// (#64's skills parameter) through this option; unknown names are
-// dropped, so callers validate them first.
+// WithSkills restricts the prompt's skill listing to the named skills.
 func WithSkills(names []string) Option {
 	return func(p *Prompt) {
 		p.skillFilter = names
 	}
 }
 
-// WithContextPaths replaces the config's context_paths for this
-// prompt's render. An agent definition that sets context_paths (#432)
-// renders the agent's own context files instead of the global options'
-// paths; the default (nil or empty) keeps the config's paths.
+// WithContextPaths replaces the config's context paths for this prompt.
 func WithContextPaths(paths []string) Option {
 	return func(p *Prompt) {
 		p.contextPaths = paths
 	}
 }
 
-// WithContextRoot sets the directory relative context paths resolve
-// against — the project's and the agent definition's context_paths
-// alike, and any relative global_context_paths. The default (empty) is
-// the store's working directory, which is where every prompt but a
-// dispatched agent's reads its notes. A dispatch renders against a
-// store whose working directory is a worktree cut from a revision the
-// model chose, so its context files must instead come from the
-// parent's checkout, the one the user trusts (#561): the dispatched
-// agent still works inside the worktree, only its project notes are
-// read elsewhere.
+// WithContextRoot resolves relative context paths against dir instead of
+// the store's working directory.
 func WithContextRoot(dir string) Option {
 	return func(p *Prompt) {
 		p.contextRoot = dir
 	}
 }
 
-// WithA2UI enables the template's A2UI section, which tells the model it may
-// emit <a2ui-json> surfaces. Crush's chat TUI renders those blocks via a2tea;
-// consumers that only ever see plain text (scripted crush run, headless serve
-// clients) receive them as raw markup, so deployments that need plain-text
-// output can turn the section off with options.disable_a2ui — the coordinator
-// applies that setting.
+// WithA2UI turns on the template's A2UI section.
 func WithA2UI() Option {
 	return func(p *Prompt) {
 		p.a2ui = true
 	}
 }
 
-// WithScheduling enables the template's scheduling guidance, which tells the
-// model to reach for the CronCreate / CronList / CronDelete tools instead of
-// bash sleep loops. Guidance follows the tool: callers that build a coder
-// prompt without registering the cron tools — the agent package's own tests
-// among them — leave it off, so the model is never pointed at a tool it does
-// not have.
+// WithScheduling turns on the template's scheduled-task section.
 func WithScheduling() Option {
 	return func(p *Prompt) {
 		p.scheduling = true
@@ -154,11 +155,59 @@ func filterSkillsByName(all []*skills.Skill, names []string) []*skills.Skill {
 	return filtered
 }
 
+// WithCanWrite marks the prompt as belonging to an agent that can edit files.
+func WithCanWrite(canWrite bool) Option {
+	return func(p *Prompt) {
+		p.canWrite = canWrite
+	}
+}
+
+// WithToolNames sets the tools the agent is actually given, so a prompt that
+// advertises its tools cannot promise one that was never attached.
+func WithToolNames(names []string) Option {
+	return func(p *Prompt) {
+		p.toolNames = names
+	}
+}
+
+func WithWorkingDir(workingDir string) Option {
+	return func(p *Prompt) {
+		p.workingDir = workingDir
+	}
+}
+
+// WithSkillOverrides supplies the repository-scoped skill toggle state,
+// evaluated when the prompt is built. disabled lists skills turned off
+// for the repository; enabled lists config-disabled skills turned back
+// on for it.
+func WithSkillOverrides(disabled, enabled func(ctx context.Context) []string) Option {
+	return func(p *Prompt) {
+		p.skillOverrides = func(ctx context.Context) (d, e []string) {
+			if disabled != nil {
+				d = disabled(ctx)
+			}
+			if enabled != nil {
+				e = enabled(ctx)
+			}
+			return d, e
+		}
+	}
+}
+
+// NewPrompt parses promptTemplate up front, so a malformed template fails
+// here instead of on every turn that builds it.
 func NewPrompt(name, promptTemplate string, opts ...Option) (*Prompt, error) {
+	t, err := template.New(name).Funcs(template.FuncMap{"join": strings.Join}).Parse(promptTemplate)
+	if err != nil {
+		return nil, fmt.Errorf("parsing %s prompt template: %w", name, err)
+	}
 	p := &Prompt{
 		name:     name,
-		template: promptTemplate,
+		template: t,
 		now:      time.Now,
+		// A plain text match is deliberately conservative: any template
+		// that could reach the field names it, so none goes without.
+		needsGitStatus: strings.Contains(promptTemplate, "GitStatus"),
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -167,16 +216,12 @@ func NewPrompt(name, promptTemplate string, opts ...Option) (*Prompt, error) {
 }
 
 func (p *Prompt) Build(ctx context.Context, provider, model string, store *config.ConfigStore) (string, error) {
-	t, err := template.New(p.name).Parse(p.template)
-	if err != nil {
-		return "", fmt.Errorf("parsing template: %w", err)
-	}
 	var sb strings.Builder
 	d, err := p.promptData(ctx, provider, model, store)
 	if err != nil {
 		return "", err
 	}
-	if err := t.Execute(&sb, d); err != nil {
+	if err := p.template.Execute(&sb, d); err != nil {
 		return "", fmt.Errorf("executing template: %w", err)
 	}
 
@@ -224,8 +269,8 @@ func processContextPath(p, root string) []ContextFile {
 	return contexts
 }
 
-// expandPath expands ~ and environment variables in file paths
-func expandPath(path string, store *config.ConfigStore) string {
+// ExpandPath resolves ~ and environment variables in a config-supplied path.
+func ExpandPath(path string, store *config.ConfigStore) string {
 	path = home.Long(path)
 	// Handle environment variable expansion using the same pattern as config
 	if strings.HasPrefix(path, "$") {
@@ -237,13 +282,14 @@ func expandPath(path string, store *config.ConfigStore) string {
 	return path
 }
 
+// loadContextFiles loads and deduplicates context files from a list of paths.
 // loadContextFiles loads and deduplicates context files from a list of
 // paths. Relative paths resolve against root; the store only expands
 // variables in them.
 func loadContextFiles(paths []string, root string, store *config.ConfigStore) map[string][]ContextFile {
 	files := map[string][]ContextFile{}
 	for _, pth := range paths {
-		expanded := expandPath(pth, store)
+		expanded := ExpandPath(pth, store)
 		pathKey := strings.ToLower(expanded)
 		if _, ok := files[pathKey]; ok {
 			continue
@@ -256,11 +302,11 @@ func loadContextFiles(paths []string, root string, store *config.ConfigStore) ma
 func (p *Prompt) promptData(ctx context.Context, provider, model string, store *config.ConfigStore) (PromptDat, error) {
 	workingDir := cmp.Or(p.workingDir, store.WorkingDir())
 	platform := cmp.Or(p.platform, runtime.GOOS)
+
+	cfg := store.Config()
 	// Context files come from the store's working directory unless the
 	// caller rooted them elsewhere (WithContextRoot, #561).
 	contextRoot := cmp.Or(p.contextRoot, store.WorkingDir())
-
-	cfg := store.Config()
 	contextPaths := cfg.Options.ContextPaths
 	if len(p.contextPaths) > 0 {
 		contextPaths = p.contextPaths
@@ -282,7 +328,7 @@ func (p *Prompt) promptData(ctx context.Context, provider, model string, store *
 	if len(cfg.Options.SkillsPaths) > 0 {
 		expandedPaths := make([]string, 0, len(cfg.Options.SkillsPaths))
 		for _, pth := range cfg.Options.SkillsPaths {
-			expandedPaths = append(expandedPaths, expandPath(pth, store))
+			expandedPaths = append(expandedPaths, ExpandPath(pth, store))
 		}
 		for _, userSkill := range skills.Discover(expandedPaths) {
 			if builtinNames[userSkill.Name] {
@@ -297,6 +343,28 @@ func (p *Prompt) promptData(ctx context.Context, provider, model string, store *
 
 	// Filter out disabled skills.
 	allSkills = skills.Filter(allSkills, cfg.Options.DisabledSkills)
+
+	// Apply repository-scoped toggle overrides on top: repo-disabled
+	// skills hide too, and config-disabled skills with a repository
+	// enabled override come back for this repository.
+	if p.skillOverrides != nil {
+		repoDisabled, repoEnabled := p.skillOverrides(ctx)
+		effective := make(map[string]bool, len(repoDisabled))
+		for _, name := range repoDisabled {
+			effective[name] = true
+		}
+		for _, name := range repoEnabled {
+			delete(effective, name)
+		}
+		if len(effective) > 0 {
+			disabled := make([]string, 0, len(effective))
+			for name := range effective {
+				disabled = append(disabled, name)
+			}
+			slices.Sort(disabled)
+			allSkills = skills.Filter(allSkills, disabled)
+		}
+	}
 
 	// Restrict to the caller's skill set when one was given.
 	if len(p.skillFilter) > 0 {
@@ -317,12 +385,14 @@ func (p *Prompt) promptData(ctx context.Context, provider, model string, store *
 		Platform:      platform,
 		Date:          p.now().Format("1/2/2006"),
 		Time:          p.now().Format("3:04:05 PM MST"),
-		AvailSkillXML: availSkillXML,
 		A2UI:          p.a2ui,
 		A2UIVersion:   a2ui.Version,
 		Scheduling:    p.scheduling,
+		AvailSkillXML: availSkillXML,
+		CanWrite:      p.canWrite,
+		ToolNames:     p.toolNames,
 	}
-	if isGit {
+	if isGit && p.needsGitStatus {
 		var err error
 		data.GitStatus, err = getGitStatus(ctx, store.WorkingDir())
 		if err != nil {
@@ -345,10 +415,16 @@ func isGitRepo(dir string) bool {
 }
 
 func getGitStatus(ctx context.Context, dir string) (string, error) {
+	branch := getGitBranch(dir)
+	// Nobody approved these commands, so git runs hardened, and not at all
+	// unless the repository's config is known to be inert.
+	if _, untrusted := shell.UntrustedGitConfig(ctx, dir); untrusted {
+		return branch, nil
+	}
 	sh := shell.NewShell(&shell.Options{
 		WorkingDir: dir,
+		HardenGit:  true,
 	})
-	branch := getGitBranch(dir)
 	status, err := getGitStatusSummary(ctx, sh)
 	if err != nil {
 		return "", err

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/dispatch"
@@ -125,18 +125,21 @@ func fantasyMessageText(msg fantasy.Message) string {
 	return b.String()
 }
 
-func newInjectionSessionAgent(env fakeEnv, model fantasy.LanguageModel, tools []fantasy.AgentTool) *sessionAgent {
+func newInjectionSessionAgent(t *testing.T, env fakeEnv, model fantasy.LanguageModel, tools []fantasy.AgentTool) *sessionAgent {
 	small := &finishStreamModel{text: "title"}
 	sa := NewSessionAgent(SessionAgentOptions{
-		LargeModel: Model{Model: model, CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 10000}},
-		SmallModel: Model{Model: small, CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 10000}},
-		IsYolo:     true,
-		IsSubAgent: true,
-		Sessions:   env.sessions,
-		Messages:   env.messages,
-		Tools:      tools,
+		Models: func() ModelSet {
+			return ModelSet{
+				Large: Model{Model: model, CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 10000}},
+				Small: Model{Model: small, CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 10000}},
+			}
+		},
+		IsSubAgent:  true,
+		Sessions:    env.sessions,
+		Messages:    env.messages,
+		Permissions: newTestPermissionService(env.workingDir, true, nil),
+		Tools:       tools,
 	}).(*sessionAgent)
-	env.joinTitles(sa)
 	return sa
 }
 
@@ -152,7 +155,7 @@ func TestEnqueueWhenBusyFoldsInjectionIntoRunningTurn(t *testing.T) {
 	env := testEnv(t)
 	model := &twoStepEchoModel{}
 	echo, echoState := newGatedEchoTool()
-	sa := newInjectionSessionAgent(env, model, []fantasy.AgentTool{echo})
+	sa := newInjectionSessionAgent(t, env, model, []fantasy.AgentTool{echo})
 
 	sess, err := env.sessions.Create(t.Context(), "session")
 	require.NoError(t, err)
@@ -174,12 +177,13 @@ func TestEnqueueWhenBusyFoldsInjectionIntoRunningTurn(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("run never reached the tool call")
 	}
-	require.True(t, sa.IsSessionBusy(sess.ID), "the turn must be active while the tool runs")
+	require.True(t, sa.HasPendingWork(sess.ID), "the turn must be active while the tool runs")
 
 	// Inject behind the busy session — the primitive behind #312's queue.
 	require.True(t, sa.EnqueueWhenBusy(SessionAgentCall{
 		SessionID:      sess.ID,
 		Prompt:         "stop writing Rust",
+		Steer:          true,
 		NonInteractive: true,
 	}), "injection into a busy session must enqueue")
 	require.Equal(t, 1, sa.QueuedPrompts(sess.ID))
@@ -238,7 +242,7 @@ func TestEnqueueWhenBusyOrderingAndConcurrency(t *testing.T) {
 	env := testEnv(t)
 	model := &twoStepEchoModel{}
 	echo, echoState := newGatedEchoTool()
-	sa := newInjectionSessionAgent(env, model, []fantasy.AgentTool{echo})
+	sa := newInjectionSessionAgent(t, env, model, []fantasy.AgentTool{echo})
 
 	sess, err := env.sessions.Create(t.Context(), "session")
 	require.NoError(t, err)
@@ -375,10 +379,10 @@ func (m *twoStepEchoModel) stepsCount() int {
 // and the injection queue both behave for real.
 func newFinalStepDispatchEnv(t *testing.T, env fakeEnv, model fantasy.LanguageModel, tools []fantasy.AgentTool) *coordinator {
 	t.Helper()
-	sa := newInjectionSessionAgent(env, model, tools)
-	c := newDispatchTestCoordinator(t, env)
-	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error) {
-		return &dispatchedAgent{
+	sa := newInjectionSessionAgent(t, env, model, tools)
+	c := newDispatchCoordinator(t, env)
+	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
+		return &dispatchAgent{
 			agent:       sa,
 			model:       dispatchTestModel(),
 			providerCfg: config.ProviderConfig{ID: "test-provider"},
@@ -514,7 +518,7 @@ func TestOnConsumedTrueOnFold(t *testing.T) {
 	env := testEnv(t)
 	model := &twoStepEchoModel{}
 	echo, echoState := newGatedEchoTool()
-	sa := newInjectionSessionAgent(env, model, []fantasy.AgentTool{echo})
+	sa := newInjectionSessionAgent(t, env, model, []fantasy.AgentTool{echo})
 
 	sess, err := env.sessions.Create(t.Context(), "session")
 	require.NoError(t, err)
@@ -562,7 +566,7 @@ func TestOnConsumedFalseOnCancelDrop(t *testing.T) {
 	env := testEnv(t)
 	model := &twoStepEchoModel{}
 	echo, echoState := newGatedEchoTool()
-	sa := newInjectionSessionAgent(env, model, []fantasy.AgentTool{echo})
+	sa := newInjectionSessionAgent(t, env, model, []fantasy.AgentTool{echo})
 
 	sess, err := env.sessions.Create(t.Context(), "session")
 	require.NoError(t, err)
@@ -612,7 +616,7 @@ func TestOnConsumedTrueOnDequeuedTurn(t *testing.T) {
 	env := testEnv(t)
 	model := &twoStepEchoModel{}
 	echo, echoState := newGatedEchoTool()
-	sa := newInjectionSessionAgent(env, model, []fantasy.AgentTool{echo})
+	sa := newInjectionSessionAgent(t, env, model, []fantasy.AgentTool{echo})
 
 	sess, err := env.sessions.Create(t.Context(), "session")
 	require.NoError(t, err)
@@ -681,7 +685,7 @@ func TestOnConsumedTrueOnSummarizeDequeue(t *testing.T) {
 		OnConsumed:        rec.record,
 	})
 
-	require.NoError(t, sa.Summarize(t.Context(), sess.ID, nil, nil))
+	require.NoError(t, sa.Summarize(t.Context(), sess.ID, sa.Model(), nil, nil))
 
 	require.Equal(t, []bool{true}, rec.verdicts(),
 		"a call Summarize dequeues must report consumed exactly once, with true")

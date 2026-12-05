@@ -4,10 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/crush/internal/agent/prompt"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/stretchr/testify/require"
@@ -19,22 +19,19 @@ import (
 // buildAgent starts readiness goroutines that build the system prompt and the
 // initial tool list. Several server entry points build an agent from a
 // short-lived HTTP request context — the InitAgent/UpdateAgent handlers, and
-// the sub-agent build reached through UpdateModels -> buildTools -> agentTool.
+// the subagent build reached through UpdateModels -> buildTools -> agentTool.
 // When that request context was canceled the moment the handler returned, the
-// readiness work recorded context.Canceled and every later coordinator.run
-// failed at its readiness wait before emitting anything — the session hung
-// with no visible LLM response. (This was made worse while the tool-list
-// goroutine also blocked in mcp.WaitForInit, which kept it parked long enough
-// to observe the cancellation; the readiness work no longer waits on MCP init
-// — see coordinator.run — but the cancellation detachment still matters.)
+// readyWg errgroup recorded context.Canceled and every later coordinator.run
+// failed at readyWg.Wait() before emitting anything — the session hung with
+// no visible LLM response. (This was made worse while the tool-list goroutine
+// also blocked in mcp.WaitForInit, which kept it parked long enough to
+// observe the cancellation; the readiness work no longer waits on MCP init —
+// see coordinator.run — but the cancellation detachment still matters.)
 //
 // The fix detaches the readiness work from the caller context via
 // context.WithoutCancel, so canceling the context that triggered the build no
-// longer poisons readiness. Here we build an agent with a cancelable context,
-// cancel it, and require that the agent still becomes ready cleanly.
-//
-// @joestump-agent 09/22/2026 - Waits on the built agent's own readiness latch
-// instead of the coordinator-wide readyWg errgroup, which #298 removed.
+// longer poisons readyWg. Here we build an agent with a cancelable context,
+// cancel it, and require that readyWg still completes cleanly.
 func TestBuildAgentReadinessSurvivesCallerCancellation(t *testing.T) {
 	env := testEnv(t)
 
@@ -53,7 +50,7 @@ func TestBuildAgentReadinessSurvivesCallerCancellation(t *testing.T) {
 }`
 	require.NoError(t, os.WriteFile(filepath.Join(env.workingDir, "crush.json"), []byte(crushJSON), 0o644))
 
-	cfg, err := config.Init(env.workingDir, "", false)
+	cfg, err := config.Init(t.Context(), env.workingDir, "", false)
 	require.NoError(t, err)
 	cfg.SetupAgents()
 
@@ -72,10 +69,12 @@ func TestBuildAgentReadinessSurvivesCallerCancellation(t *testing.T) {
 	mcp.ArmInit()
 	t.Cleanup(mcp.DisarmInit)
 
+	p, err := loadPrompt(cfg, "coder", prompt.WithWorkingDir(env.workingDir))
+	require.NoError(t, err)
 	agentCfg := cfg.Config().Agents[config.AgentCoder]
 
 	ctx, cancel := context.WithCancel(context.Background())
-	built, err := coord.buildAgent(ctx, agentCfg, false)
+	_, err = coord.buildAgent(ctx, &coord.readyWg, p, agentCfg, false)
 	require.NoError(t, err)
 
 	// The caller goes away, mirroring an HTTP handler returning and canceling
@@ -83,58 +82,87 @@ func TestBuildAgentReadinessSurvivesCallerCancellation(t *testing.T) {
 	cancel()
 
 	done := make(chan error, 1)
-	go func() { done <- built.WaitReady() }()
+	go func() { done <- coord.readyWg.Wait() }()
 
 	select {
 	case err := <-done:
 		// context.Canceled is the regression: the caller's cancellation
-		// leaked into the readiness work and poisoned the latch.
+		// leaked into the readiness work and poisoned the errgroup.
 		require.NotErrorIs(t, err, context.Canceled,
-			"readiness was poisoned by caller cancellation (client/server new-session hang regression)")
+			"readyWg was poisoned by caller cancellation (client/server new-session hang regression)")
 		require.NoError(t, err, "unexpected buildAgent readiness error")
 	case <-time.After(2 * time.Second):
-		t.Fatal("readiness did not settle; the readiness goroutines must not block on MCP init")
+		t.Fatal("readyWg did not complete; the readiness goroutines must not block on MCP init")
 	}
 }
 
-// TestConcurrentRunsDoNotPanicOnAgentReadiness is a regression test for the
-// channel-mode crash loop in joestump-agent/crush#298.
+// TestTaskAgentsDoNotJoinCoordinatorReadiness is a regression test for a
+// "sync: WaitGroup is reused before previous Wait has returned" panic.
 //
-// Readiness used to live in one errgroup.Group on the coordinator: every run
-// waited on it, and every buildAgent added to it. buildAgent is not
-// once-per-process — coordinator.run calls UpdateModels, which reaches
-// buildTools -> agentTool -> buildAgent for the sub-agent on every single run —
-// so with two runs in flight one could register readiness work while the other
-// was parked in Wait. Go 1.27's sync.WaitGroup treats that as reuse before Wait
-// returned and panics, taking the process down; channel mode hit it constantly
-// because messages arrive unsolicited and concurrently.
-//
-// Each run below waits for readiness and then builds a sub-agent, so a handful
-// of concurrent runs reproduces the interleaving. The runs are expected to fail
-// (the session does not exist and the provider port is closed); the assertion
-// is that the process survives them. A panic in a run goroutine takes the test
-// binary down with it, which is the failure signal.
-//
-// @joestump-agent 09/22/2026 - Added with the per-agent readiness latch.
-func TestConcurrentRunsDoNotPanicOnAgentReadiness(t *testing.T) {
-	coord := newGateTestCoordinator(t, true)
+// Every turn rebuilds the task subagents (run -> updateAgentModels ->
+// buildTools -> taskAgents). Those builds used to join the coordinator's
+// readyWg while another run, such as a subagent report being delivered,
+// was blocked in readyWg.Wait. Adding work to a WaitGroup with a Wait in
+// flight panics. The subagents now use a group of their own, and are fully
+// set up by the time taskAgents returns.
+func TestTaskAgentsDoNotJoinCoordinatorReadiness(t *testing.T) {
+	env := testEnv(t)
 
-	const (
-		workers = 8
-		rounds  = 25
-	)
+	crushJSON := `{
+  "options": {"disable_default_providers": true, "disable_provider_auto_update": true},
+  "providers": {"mock": {"id": "mock", "name": "Mock", "type": "openai",
+    "base_url": "http://127.0.0.1:9/v1", "api_key": "test-key",
+    "models": [{"id": "mock-model", "name": "Mock", "context_window": 8192, "default_max_tokens": 128}]}},
+  "models": {"large": {"provider": "mock", "model": "mock-model"},
+             "small": {"provider": "mock", "model": "mock-model"}}
+}`
+	require.NoError(t, os.WriteFile(filepath.Join(env.workingDir, "crush.json"), []byte(crushJSON), 0o644))
 
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
+	cfg, err := config.Init(t.Context(), env.workingDir, "", false)
+	require.NoError(t, err)
+	cfg.SetupAgents()
+
+	coord := &coordinator{
+		cfg:         cfg,
+		sessions:    env.sessions,
+		messages:    env.messages,
+		permissions: env.permissions,
+		history:     env.history,
+		filetracker: *env.filetracker,
+	}
+
+	stop := make(chan struct{})
+	waiters := make(chan error, 4)
+	for range 4 {
 		go func() {
-			defer wg.Done()
-			for range rounds {
-				// The error is irrelevant — reaching the readiness wait and
-				// the sub-agent build inside UpdateModels is the point.
-				_, _ = coord.run(context.Background(), nil, "missing-session", "hello")
+			for {
+				select {
+				case <-stop:
+					waiters <- nil
+					return
+				default:
+				}
+				if err := coord.readyWg.Wait(); err != nil {
+					waiters <- err
+					return
+				}
 			}
 		}()
 	}
-	wg.Wait()
+
+	for range 20 {
+		agents, err := coord.taskAgents(context.Background(), false)
+		require.NoError(t, err)
+		for access, agent := range agents {
+			sa, ok := agent.(*sessionAgent)
+			require.True(t, ok)
+			require.NotEmpty(t, sa.systemPrompt.Get(), "%s subagent returned before its system prompt was set", access)
+			require.NotZero(t, sa.tools.Len(), "%s subagent returned before its tools were set", access)
+		}
+	}
+
+	close(stop)
+	for range 4 {
+		require.NoError(t, <-waiters)
+	}
 }

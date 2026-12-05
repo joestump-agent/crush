@@ -8,8 +8,7 @@ package agenttest
 import (
 	"context"
 
-	"charm.land/catwalk/pkg/catwalk"
-	"charm.land/fantasy/providers/openaicompat"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
@@ -17,41 +16,27 @@ import (
 	"github.com/charmbracelet/crush/internal/session"
 )
 
-// CoordinatorOption mutates agent.CoordinatorOptions after the minimal
-// default wiring is applied, letting tests inject dependencies the
-// default leaves nil (e.g. a DispatchHost for A2A-runtime tests).
-type CoordinatorOption func(*agent.CoordinatorOptions)
-
-// WithDispatchHost wires the A2A host before the coordinator starts, so
-// runs that serve over the runtime find it and agent definitions are
-// published on it during construction.
-func WithDispatchHost(host agent.DispatchHost) CoordinatorOption {
-	return func(o *agent.CoordinatorOptions) { o.DispatchHost = host }
-}
-
 // NewCoordinator builds a real agent.Coordinator through the production
 // agent.NewCoordinator constructor so the RunAccepted / BeginAccepted /
 // run path (including UpdateModels) is the actual code under test.
 //
 // It installs a minimal config with a single openai-compatible provider
-// whose model resolves offline. run rebuilds the model on every call, so
-// the provider must construct without network I/O; the cancel-on-entry
+// whose model resolves offline. The model is built on first use, so the
+// provider must construct without network I/O; the cancel-on-entry
 // path this helper is built to exercise returns before any model call,
 // so no request is ever issued. The coder agent's allowed-tools list is
-// cleared to keep tool construction cheap and free of sub-agent wiring.
+// cleared to keep tool construction cheap and free of subagent wiring.
 //
 // The optional coordinator dependencies (history, filetracker, LSP,
 // notify, runComplete, skills) are nil: run guards the publisher fields
-// and the cancel-on-entry path never touches the others. Options passed
-// in opts are applied last and may set any of those fields.
+// and the cancel-on-entry path never touches the others.
 func NewCoordinator(
 	ctx context.Context,
 	workingDir string,
 	sessions session.Service,
 	messages message.Service,
-	opts ...CoordinatorOption,
 ) (agent.Coordinator, error) {
-	cfg, err := config.Init(workingDir, "", false)
+	cfg, err := config.Init(ctx, workingDir, "", false)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +48,7 @@ func NewCoordinator(
 	cfg.Config().Providers.Set(providerID, config.ProviderConfig{
 		ID:      providerID,
 		Name:    "Test",
-		Type:    openaicompat.Name,
+		Type:    catwalk.TypeCompletions,
 		BaseURL: "http://127.0.0.1:0/v1",
 		APIKey:  "test",
 		Models:  []catwalk.Model{{ID: modelID, DefaultMaxTokens: 4096}},
@@ -73,19 +58,15 @@ func NewCoordinator(
 	cfg.OverridePreferredModel(config.SelectedModelTypeSmall, selected)
 	cfg.SetupAgents()
 
-	// Keep buildTools light: no sub-agent or agentic-fetch construction.
+	// Keep buildTools light: no subagent or agentic-fetch construction.
 	coderCfg := cfg.Config().Agents[config.AgentCoder]
 	coderCfg.AllowedTools = nil
 	cfg.Config().Agents[config.AgentCoder] = coderCfg
 
-	copts := agent.CoordinatorOptions{
+	return agent.NewCoordinator(ctx, agent.CoordinatorOptions{
 		Config:      cfg,
 		Sessions:    sessions,
 		Messages:    messages,
-		Permissions: permission.NewPermissionService(workingDir, true, nil),
-	}
-	for _, opt := range opts {
-		opt(&copts)
-	}
-	return agent.NewCoordinator(ctx, copts)
+		Permissions: permission.NewPermissionService(workingDir, nil, nil),
+	})
 }

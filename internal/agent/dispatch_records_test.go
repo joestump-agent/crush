@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -217,11 +218,15 @@ func (a *queueingMainAgent) SetModels(_, _ Model) {}
 
 func (a *queueingMainAgent) SetTools(_ []fantasy.AgentTool) {}
 
-func (a *queueingMainAgent) IsSessionBusy(sessionID string) bool {
+// HasPendingWork is the busy probe the coordinator consults before a
+// delivery. staleIdle makes exactly one probe read idle, so a test can
+// hand a result to a session whose turn is still running and have the
+// flush reach the queue.
+func (a *queueingMainAgent) HasPendingWork(sessionID string) bool {
 	if a.staleIdle.CompareAndSwap(true, false) {
 		return false
 	}
-	return a.sessionAgent.IsSessionBusy(sessionID)
+	return a.sessionAgent.HasPendingWork(sessionID)
 }
 
 // The review gap on #355: a delivery queued behind a busy parent was
@@ -247,16 +252,16 @@ func TestQueuedDeliveryStampedWhenConsumed(t *testing.T) {
 	small := fake.model
 	small.Model = &finishStreamModel{text: "title"}
 	sa := NewSessionAgent(SessionAgentOptions{
-		LargeModel: large,
-		SmallModel: small,
-		IsYolo:     true,
-		IsSubAgent: true,
-		Sessions:   c.sessions,
-		Messages:   c.messages,
-		Tools:      []fantasy.AgentTool{echo},
+		Models: func() ModelSet {
+			return ModelSet{Large: large, Small: small}
+		},
+		IsSubAgent:  true,
+		Sessions:    c.sessions,
+		Messages:    c.messages,
+		Permissions: newTestPermissionService(t.TempDir(), true, nil),
+		Tools:       []fantasy.AgentTool{echo},
 	}).(*sessionAgent)
-	// Wait for its title generation before the env closes the database.
-	t.Cleanup(sa.titles.Wait)
+	joinTitles(t, sa)
 	main := &queueingMainAgent{sessionAgent: sa}
 	c.agents[config.AgentCoder] = main
 	c.mainAgent = main
@@ -291,7 +296,9 @@ func TestQueuedDeliveryStampedWhenConsumed(t *testing.T) {
 	case err := <-runDone:
 		require.NoError(t, err)
 	case <-time.After(10 * time.Second):
-		t.Fatal("the parent's turn and the delivery turn never finished")
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		t.Fatalf("the parent's turn and the delivery turn never finished\n%s", buf[:n])
 	}
 	awaitSpawn(t, spawned, "the delivered stamp")
 	require.Empty(t, undeliveredIDs(t, records), "a consumed delivery must be stamped delivered")

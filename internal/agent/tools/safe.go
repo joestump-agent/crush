@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/shell"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -40,20 +42,6 @@ type safeCommand struct {
 	// It is false for commands that mutate when handed an operand, such
 	// as `git branch <name>` (creates) or `git remote add` (writes).
 	allowOperands bool
-	// operandsWithFlags lists flags that turn operands into read-only
-	// patterns: `git branch --list 'feat/*'` and `git tag -l 'v1.*'`
-	// filter the listing, while the same operand without the flag
-	// creates a branch or tag. When set, operands are accepted only if
-	// one of these flags is present anywhere in the arguments as a real
-	// flag — not swallowed as the value of a value-taking flag (`git
-	// branch --format -l <name>` creates, because git consumes `-l` as
-	// the format string); the flag must also be in allowFlags, which
-	// keeps the rest of the entry's policy in force.
-	operandsWithFlags []string
-	// valueFlags lists the flags of this entry that consume a separate
-	// value token, so the operandsWithFlags scan can tell a real flag
-	// from a token eaten as a value.
-	valueFlags []string
 }
 
 // gitCodeExecFlags are flags that make an otherwise read-only git
@@ -76,6 +64,13 @@ var gitCodeExecFlags = []string{
 	"--exec",
 }
 
+// gitSafeDenyFlags are the flags the read-only git entries reject: the ones
+// that run a program, plus --submodule, whose =diff form makes git enter
+// any submodule a commit names under that submodule's own config, which
+// the repository config check can't enumerate. The other forms only change
+// formatting, but every spelling prompts rather than parse the value.
+var gitSafeDenyFlags = append(slices.Clone(gitCodeExecFlags), "--submodule")
+
 // safeCommands are the command forms that skip the permission prompt.
 //
 // The bar for membership is that the command cannot write to the
@@ -86,10 +81,9 @@ var gitCodeExecFlags = []string{
 //
 // Deliberately absent:
 //
-//   - env, nice, nohup, timeout: these execute an arbitrary command given
-//     to them. They are handled by peelWrapper instead, which unwraps
-//     them and re-checks whatever is inside. (`time` needs no entry: it
-//     is a shell keyword, handled in safeStmt.)
+//   - env, nice, nohup, timeout: shell.ResolveArgv looks through them to
+//     the command they run, which is checked instead. (`time` needs no
+//     entry: it is a shell keyword, handled in safeStmt.)
 //   - kill, killall: signal arbitrary processes.
 //   - set, unset: mutate shell state.
 //   - git branch/tag/remote with operands, and any git subcommand that
@@ -141,16 +135,16 @@ var safeCommands = []safeCommand{
 	{argv: []string{"whoami"}, allowOperands: false},
 
 	// Git — read-only porcelain.
-	{argv: []string{"git", "blame"}, denyFlags: gitCodeExecFlags, allowOperands: true},
-	{argv: []string{"git", "describe"}, denyFlags: gitCodeExecFlags, allowOperands: true},
-	{argv: []string{"git", "diff"}, denyFlags: gitCodeExecFlags, allowOperands: true},
-	{argv: []string{"git", "grep"}, denyFlags: gitCodeExecFlags, allowOperands: true},
-	{argv: []string{"git", "log"}, denyFlags: gitCodeExecFlags, allowOperands: true},
-	{argv: []string{"git", "ls-files"}, denyFlags: gitCodeExecFlags, allowOperands: true},
-	{argv: []string{"git", "rev-parse"}, denyFlags: gitCodeExecFlags, allowOperands: true},
-	{argv: []string{"git", "shortlog"}, denyFlags: gitCodeExecFlags, allowOperands: true},
-	{argv: []string{"git", "show"}, denyFlags: gitCodeExecFlags, allowOperands: true},
-	{argv: []string{"git", "status"}, denyFlags: gitCodeExecFlags, allowOperands: true},
+	{argv: []string{"git", "blame"}, denyFlags: gitSafeDenyFlags, allowOperands: true},
+	{argv: []string{"git", "describe"}, denyFlags: gitSafeDenyFlags, allowOperands: true},
+	{argv: []string{"git", "diff"}, denyFlags: gitSafeDenyFlags, allowOperands: true},
+	{argv: []string{"git", "grep"}, denyFlags: gitSafeDenyFlags, allowOperands: true},
+	{argv: []string{"git", "log"}, denyFlags: gitSafeDenyFlags, allowOperands: true},
+	{argv: []string{"git", "ls-files"}, denyFlags: gitSafeDenyFlags, allowOperands: true},
+	{argv: []string{"git", "rev-parse"}, denyFlags: gitSafeDenyFlags, allowOperands: true},
+	{argv: []string{"git", "shortlog"}, denyFlags: gitSafeDenyFlags, allowOperands: true},
+	{argv: []string{"git", "show"}, denyFlags: gitSafeDenyFlags, allowOperands: true},
+	{argv: []string{"git", "status"}, denyFlags: gitSafeDenyFlags, allowOperands: true},
 
 	// Git — read-only forms of otherwise-mutating subcommands. These take
 	// no operands: `git branch <name>` creates, `git tag <name>` creates,
@@ -163,13 +157,7 @@ var safeCommands = []safeCommand{
 			"-v", "-vv", "--verbose", "--show-current",
 			"--format", "--sort",
 		},
-		allowOperands:     false,
-		operandsWithFlags: []string{"-l", "--list"},
-		valueFlags: []string{
-			"--format", "--sort",
-			"--contains", "--no-contains",
-			"--merged", "--no-merged", "--points-at",
-		},
+		allowOperands: false,
 	},
 	{
 		argv:          []string{"git", "tag"},
@@ -179,13 +167,7 @@ var safeCommands = []safeCommand{
 			"--merged", "--no-merged", "--points-at",
 			"--format", "--sort",
 		},
-		allowOperands:     false,
-		operandsWithFlags: []string{"-l", "--list"},
-		valueFlags: []string{
-			"--format", "--sort",
-			"--contains", "--no-contains",
-			"--merged", "--no-merged", "--points-at",
-		},
+		allowOperands: false,
 	},
 	// The filter flags above take a commit-ish operand. Requiring one of
 	// them to be present is what keeps `git branch <name>` (creates) and
@@ -236,143 +218,9 @@ var safeCommands = []safeCommand{
 		allowOperands: true,
 	},
 
-	// `env` with no command to run just prints the environment. The
-	// wrapper peel below only fires when there is an inner command, so
-	// this entry is reached exactly when there is not.
+	// Bare `env` prints the environment; this only matters if the user
+	// drops env from the block list.
 	{argv: []string{"env"}, restrictFlags: true, allowOperands: false},
-}
-
-// commandWrapper describes a command that runs another command given to
-// it. Auto-approving the wrapper itself would auto-approve anything it
-// was handed, so instead the wrapper is peeled off and the command inside
-// is checked against [safeCommands] on its own merits.
-type commandWrapper struct {
-	// name is the wrapper's command name.
-	name string
-	// valueFlags are flags that consume the following token as their
-	// value, which must be skipped when hunting for the inner command
-	// (`nice -n 10 ls` → the "10" is not the command).
-	valueFlags []string
-	// skipOperands is how many non-flag operands belong to the wrapper
-	// itself before the inner command begins (`timeout 5 ls` → 1).
-	skipOperands int
-}
-
-var commandWrappers = []commandWrapper{
-	// `env` takes NAME=VALUE assignments before its command, and they are
-	// deliberately not skipped here: an assignment is the same environment
-	// steering that safeStmt rejects for the `FOO=bar cmd` prefix form, so
-	// it has to fail the same way. The assignment is left in place as the
-	// inner argv's first token, which matches no entry, so the command
-	// falls through to the prompt.
-	{name: "env", valueFlags: []string{"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}},
-	{name: "nohup"},
-	{name: "nice", valueFlags: []string{"-n", "--adjustment"}},
-	{name: "timeout", skipOperands: 1, valueFlags: []string{"-s", "--signal", "-k", "--kill-after"}},
-}
-
-// maxWrapperDepth bounds how many nested wrappers are unwrapped, so a
-// pathological `nohup nohup nohup …` cannot spin.
-const maxWrapperDepth = 4
-
-// readOnlyCommands are the commands the todo enforcement ladder treats
-// as read-only (IsReadOnlyCommand): the same read-only utilities as
-// safeCommands, minus the ones that can wrap another program (kill,
-// killall, nice, nohup, time, timeout, env), change shell state (set,
-// unset) or write (git branch, git tag, git remote). The ladder keeps a
-// plain text match because it only decides whether a call counts as
-// progress; the bash tool's permission prompt uses the parsed check in
-// isSafeReadOnly.
-var readOnlyCommands = []string{
-	// Bash builtins and core utils
-	"cal",
-	"date",
-	"df",
-	"du",
-	"echo",
-	"free",
-	"groups",
-	"hostname",
-	"id",
-	"ls",
-	"printenv",
-	"ps",
-	"pwd",
-	"top",
-	"type",
-	"uname",
-	"uptime",
-	"whatis",
-	"whereis",
-	"which",
-	"whoami",
-
-	// Git
-	"git blame",
-	"git config --get",
-	"git config --list",
-	"git describe",
-	"git diff",
-	"git grep",
-	"git log",
-	"git ls-files",
-	"git ls-remote",
-	"git rev-parse",
-	"git shortlog",
-	"git show",
-	"git status",
-}
-
-var chainingMetacharacters = []string{
-	";",
-	"|",
-	"&&",
-	"$(",
-	"`",
-}
-
-// containsCommandChaining reports whether s contains shell metacharacters
-// that enable command chaining or substitution.
-func containsCommandChaining(s string) bool {
-	return slices.ContainsFunc(chainingMetacharacters, func(c string) bool {
-		return strings.Contains(s, c)
-	})
-}
-
-// prefixMatchesReadOnlyCommand reports whether command is a single
-// invocation of one of cmds: no chaining or substitution
-// metacharacters, and the command starts with an entry followed by
-// whitespace, a flag or end of string.
-func prefixMatchesReadOnlyCommand(command string, cmds []string) bool {
-	cmdLower := strings.ToLower(command)
-	if containsCommandChaining(cmdLower) {
-		return false
-	}
-	for _, safe := range cmds {
-		if !strings.HasPrefix(cmdLower, safe) {
-			continue
-		}
-		if len(cmdLower) == len(safe) || cmdLower[len(safe)] == ' ' || cmdLower[len(safe)] == '-' {
-			return true
-		}
-	}
-	return false
-}
-
-// IsReadOnlyCommand reports whether command parses as a read-only
-// command, for the todo enforcement ladder's mutation check: a single
-// invocation of a known read-only utility, with no chaining or
-// substitution. It matches the narrower readOnlyCommands list, because
-// the ladder must not count a command read-only when it can wrap another
-// program, change shell state, kill a process or write; unparseable
-// input fails closed. Redirection, backgrounding and grouping are
-// mutations the prefix check cannot see, so their metacharacters fail
-// closed too.
-func IsReadOnlyCommand(command string) bool {
-	if strings.ContainsAny(command, ">&<\n()") {
-		return false
-	}
-	return prefixMatchesReadOnlyCommand(command, readOnlyCommands)
 }
 
 func init() {
@@ -386,22 +234,12 @@ func init() {
 			safeCommand{argv: []string{"tasklist"}, allowOperands: true},
 			safeCommand{argv: []string{"where"}, allowOperands: true},
 		)
-		// The ladder only counts progress, so the network-reaching
-		// utilities are still read-only there.
-		readOnlyCommands = append(
-			readOnlyCommands,
-			"ipconfig",
-			"nslookup",
-			"ping",
-			"systeminfo",
-			"tasklist",
-			"where",
-		)
 	}
 }
 
-// isSafeReadOnly reports whether command consists entirely of read-only
-// commands that may run without a permission prompt.
+// safeCommandsIn reports whether command consists entirely of read-only
+// commands that may run without a permission prompt, and returns the
+// resolved program name of every command it matched.
 //
 // It parses the command rather than matching against its text. Matching
 // on text cannot see the difference between `echo hi` and
@@ -413,30 +251,207 @@ func init() {
 // assignment, a word that is not fully literal, or an argument that does
 // not match a [safeCommand] entry all result in false — which costs the
 // user a permission prompt and nothing more.
-func isSafeReadOnly(command string) bool {
+func safeCommandsIn(command string, extra []safeCommand) (programs []string, ok bool) {
 	file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
-	if err != nil {
+	if err != nil || len(file.Stmts) == 0 {
+		return nil, false
+	}
+	w := safeWalk{extra: extra}
+	if !w.stmts(file.Stmts) {
+		return nil, false
+	}
+	return w.programs, true
+}
+
+// IsReadOnlyCommand reports whether command consists entirely of
+// read-only commands that run without a permission prompt.
+func IsReadOnlyCommand(command string) bool {
+	_, ok := safeCommandsIn(command, nil)
+	return ok
+}
+
+// bashGrantKey returns what "allow for session" covers for a command. A
+// single plain command run by bare name is keyed by its program name, so
+// approving `git commit -m x` approves every later `git` call. Anything else
+// (lists, pipes, redirections, env assignments, non-literal words, a path
+// such as ./git, a program that runs other code such as bash or npm, a call
+// told to run another command such as `git -c core.pager=...`, or a command
+// flagged dangerous) is keyed by the exact command text, so one approval
+// cannot widen into something the user never saw.
+func bashGrantKey(command string, dangerous bool) string {
+	if dangerous {
+		return command
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
+	if err != nil || len(file.Stmts) != 1 {
+		return command
+	}
+	stmt := file.Stmts[0]
+	if len(stmt.Redirs) > 0 || stmt.Background || stmt.Coprocess || stmt.Negated || stmt.Disown {
+		return command
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Assigns) > 0 || len(call.Args) == 0 {
+		return command
+	}
+	argv, ok := literalArgs(call.Args)
+	if !ok {
+		return command
+	}
+	inner, opaque, assigns := shell.ResolveArgv(argv)
+	if opaque || assigns || len(inner) == 0 {
+		return command
+	}
+	// A wrapper handed -- is an unusual enough spelling that it keeps the
+	// exact command rather than widening to the program it runs.
+	if slices.Contains(argv[:len(argv)-len(inner)], "--") {
+		return command
+	}
+	argv = inner
+	// Only a bare program name collapses. A path such as ./git or
+	// /tmp/x/git names a specific file, which may be a script in the repo
+	// rather than the program the user approved.
+	name := argv[0]
+	if name == "" || strings.ContainsAny(name, `/\=`) || strings.HasPrefix(name, "-") {
+		return command
+	}
+	name = shell.NormalizeCommandName(name)
+	if runsArbitraryCode(name) || runsCodeViaArgs(name, argv[1:]) {
+		return command
+	}
+	return name
+}
+
+// codeRunnerFlags are flags that make an otherwise ordinary program run a
+// command it was handed, such as `rsync -e 'sh -c ...'`.
+var codeRunnerFlags = map[string][]string{
+	"rsync": {"-e", "--rsh", "--rsync-path"},
+	"tar":   {"-I", "-F", "--use-compress-program", "--to-command", "--checkpoint-action", "--info-script", "--new-volume-script"},
+	"fd":    {"-x", "-X", "--exec", "--exec-batch"},
+	"rg":    {"--pre"},
+	"sort":  {"--compress-program"},
+	"scp":   {"-S"},
+}
+
+// gitRunFlags are git subcommand flags that run a program: the ones already
+// kept off the safe list, plus rebase's and difftool's command options.
+var gitRunFlags = append(slices.Clone(gitCodeExecFlags), "-x", "--extcmd")
+
+// gitGlobalRunFlags are git options, given before the subcommand, that set
+// config or the helper directory, either of which can name a program to run.
+var gitGlobalRunFlags = []string{"-c", "--config-env", "--exec-path"}
+
+// gitGlobalValueFlags are git options that take the next word as a value.
+var gitGlobalValueFlags = []string{"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--attr-source"}
+
+// runsCodeViaArgs reports whether a program that is ordinarily fine to
+// approve for the session has been told by its arguments to run another
+// command, so approving the program must not approve this call.
+func runsCodeViaArgs(name string, args []string) bool {
+	if name != "git" {
+		return hasRunFlag(args, codeRunnerFlags[name])
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if isFlag(arg) {
+			if slices.Contains(gitGlobalRunFlags, flagName(arg)) {
+				return true
+			}
+			if slices.Contains(gitGlobalValueFlags, arg) {
+				i++
+			}
+			continue
+		}
+		rest := args[i+1:]
+		switch arg {
+		// Config can define aliases, pagers and hooks that run commands,
+		// and the tools below run commands by design.
+		case "config", "filter-branch", "difftool", "mergetool":
+			return true
+		case "bisect":
+			return slices.Contains(rest, "run")
+		case "submodule":
+			return slices.Contains(rest, "foreach")
+		}
+		return hasRunFlag(rest, gitRunFlags)
+	}
+	return false
+}
+
+// hasRunFlag reports whether any flag in args is, or abbreviates, one of
+// run; see [flagDenied].
+func hasRunFlag(args, run []string) bool {
+	return slices.ContainsFunc(args, func(arg string) bool {
+		return isFlag(arg) && flagDenied(arg, run)
+	})
+}
+
+// codeRunners are programs whose arguments are themselves code: approving
+// `bash build.sh` or `npm test` must not approve `bash -c '<anything>'`, so
+// these keep the exact-command grant key.
+var codeRunners = []string{
+	// Shells and shell builtins that run their arguments.
+	"sh", "bash", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish",
+	"pwsh", "powershell", "cmd", "busybox",
+	"eval", "exec", "source", ".", "command", "builtin", "trap",
+	// Interpreters and runtimes.
+	"python", "python2", "python3", "pypy", "pypy3", "node", "nodejs",
+	"deno", "bun", "ruby", "irb", "perl", "php", "lua", "luajit", "tclsh",
+	"osascript", "java", "jshell", "groovy", "scala", "kotlin", "R",
+	"rscript", "julia", "awk", "gawk", "mawk", "nawk", "sed", "jq",
+	"go", "cargo", "dotnet", "swift",
+	// Package managers and task runners that run project scripts.
+	"npm", "npx", "pnpm", "pnpx", "yarn", "uv", "uvx", "pip", "pip3",
+	"pipx", "poetry", "bundle", "rake", "gradle", "gradlew", "mvn",
+	"make", "gmake", "just", "task", "ninja", "cmake",
+	// Programs that run another command given as an argument.
+	"xargs", "find", "parallel", "watch", "time", "sudo", "doas", "su",
+	"ssh", "env", "nohup", "nice", "timeout", "strace", "ltrace", "gdb",
+	"script", "flock", "chroot", "nsenter", "unshare", "setsid",
+	"stdbuf", "systemd-run", "docker", "podman", "kubectl",
+}
+
+// runsArbitraryCode reports whether name is a [codeRunners] entry, allowing
+// for a version suffix such as python3.12 or node18.
+func runsArbitraryCode(name string) bool {
+	if slices.ContainsFunc(codeRunners, func(r string) bool { return strings.EqualFold(r, name) }) {
+		return true
+	}
+	base := strings.TrimRight(name, "0123456789.-")
+	return base != name && base != "" &&
+		slices.ContainsFunc(codeRunners, func(r string) bool { return strings.EqualFold(r, base) })
+}
+
+// safeWalk judges a parsed command against the safe list plus extra,
+// collecting the program of each command it matches.
+type safeWalk struct {
+	extra    []safeCommand
+	programs []string
+}
+
+// stmts reports whether every statement in a list is safe. An empty list
+// is not: a command that resolves to nothing is not something to wave
+// through, and it is the shape a parse surprise tends to take.
+func (w *safeWalk) stmts(stmts []*syntax.Stmt) bool {
+	if len(stmts) == 0 {
 		return false
 	}
-	if len(file.Stmts) == 0 {
-		return false
-	}
-	for _, stmt := range file.Stmts {
-		if !safeStmt(stmt) {
+	for _, stmt := range stmts {
+		if !w.stmt(stmt) {
 			return false
 		}
 	}
 	return true
 }
 
-// safeStmt reports whether a single statement is read-only.
+// stmt reports whether a single statement is read-only.
 //
 // Only a bare call expression qualifies. Pipelines, lists, subshells,
 // conditionals, loops and function definitions are all rejected: each
 // either composes commands in ways this analysis does not model, or (in
 // the case of a pipeline into a non-listed command) has no benefit worth
 // the added surface.
-func safeStmt(stmt *syntax.Stmt) bool {
+func (w *safeWalk) stmt(stmt *syntax.Stmt) bool {
 	if stmt == nil || stmt.Cmd == nil {
 		return false
 	}
@@ -448,7 +463,26 @@ func safeStmt(stmt *syntax.Stmt) bool {
 	// `time` is a shell keyword rather than a command, so it arrives as
 	// its own node. It only measures what it wraps, so defer to that.
 	if clause, ok := stmt.Cmd.(*syntax.TimeClause); ok {
-		return clause.Stmt != nil && safeStmt(clause.Stmt)
+		return clause.Stmt != nil && w.stmt(clause.Stmt)
+	}
+	// Composing read-only commands leaves them read-only, so a chain is
+	// judged by its parts: `&&`, `||`, and `|` are safe exactly when both
+	// sides are. Each part keeps its own fixed argv, which is what makes
+	// this sound — unlike command substitution, where one command's output
+	// becomes another's arguments and could supply a flag that turns a
+	// read-only command into a writing one. Substitution is still refused
+	// by literalArgs below.
+	if bin, ok := stmt.Cmd.(*syntax.BinaryCmd); ok {
+		switch bin.Op {
+		case syntax.AndStmt, syntax.OrStmt, syntax.Pipe, syntax.PipeAll:
+			return w.stmt(bin.X) && w.stmt(bin.Y)
+		default:
+			return false
+		}
+	}
+	// A subshell changes where the commands run, not what they may do.
+	if sub, ok := stmt.Cmd.(*syntax.Subshell); ok {
+		return w.stmts(sub.Stmts)
 	}
 	call, ok := stmt.Cmd.(*syntax.CallExpr)
 	if !ok {
@@ -463,74 +497,62 @@ func safeStmt(stmt *syntax.Stmt) bool {
 	if !ok {
 		return false
 	}
-	return safeArgv(argv, 0)
+	return w.argv(argv)
 }
 
-// safeArgv reports whether a fully-literal argv is a safe command,
-// unwrapping command wrappers up to maxWrapperDepth.
-func safeArgv(argv []string, depth int) bool {
-	if len(argv) == 0 {
+// argv reports whether a fully-literal argv is a safe command, judging the
+// command behind any wrappers just as the block list does.
+func (w *safeWalk) argv(argv []string) bool {
+	inner, opaque, assigns := shell.ResolveArgv(argv)
+	if opaque || assigns || len(inner) == 0 {
 		return false
 	}
-	if inner, ok := peelWrapper(argv); ok {
-		if depth >= maxWrapperDepth {
-			return false
-		}
-		return safeArgv(inner, depth+1)
+	program := shell.NormalizeCommandName(inner[0])
+	// Unapproved git relies on its environment for the hardening and on
+	// finding the repository the config check probed. A wrapper such as
+	// `env -u GIT_DIR` can change both, so only git run directly skips
+	// the prompt, whichever wrapper it is.
+	if program == "git" && len(inner) != len(argv) {
+		return false
 	}
-	return slices.ContainsFunc(safeCommands, func(sc safeCommand) bool {
-		return sc.matches(argv)
-	})
+	match := func(sc safeCommand) bool { return sc.matches(inner) }
+	if !slices.ContainsFunc(safeCommands, match) && !slices.ContainsFunc(w.extra, match) {
+		return false
+	}
+	w.programs = append(w.programs, program)
+	return true
 }
 
-// peelWrapper strips a leading command wrapper and returns the command it
-// would run. The second result is false when argv is not a wrapper, or is
-// a wrapper with no inner command — `env` alone just prints the
-// environment, so it falls through to ordinary matching.
-func peelWrapper(argv []string) ([]string, bool) {
-	idx := slices.IndexFunc(commandWrappers, func(w commandWrapper) bool {
-		return w.name == argv[0]
-	})
-	if idx < 0 {
-		return nil, false
+// userSafeCommands turns configured safe command lines into entries.
+//
+// Each entry matches only the exact tokens it was given: no operands and no
+// flags beyond them, so "go build" covers `go build` and not `go build -o
+// /usr/local/bin/thing`. That is deliberately stricter than the built-in
+// entries, which carry a hand-checked flag policy per command. A setting that
+// widened itself to cover flags nobody reviewed would be a way to hand over
+// far more than the reader thought they were granting.
+func userSafeCommands(perms *config.Permissions) []safeCommand {
+	if perms == nil {
+		return nil
 	}
-	w := commandWrappers[idx]
-
-	rest := argv[1:]
-	operandsSkipped := 0
-	for len(rest) > 0 {
-		tok := rest[0]
-		switch {
-		case tok == "--":
-			rest = rest[1:]
-			// Everything after -- is the inner command.
-			if len(rest) == 0 {
-				return nil, false
-			}
-			return rest, true
-		case isFlag(tok):
-			// A flag that takes a separate value consumes the next token
-			// too, unless it was given as --flag=value.
-			consumesValue := slices.Contains(w.valueFlags, flagName(tok)) &&
-				!strings.Contains(tok, "=")
-			rest = rest[1:]
-			if consumesValue {
-				if len(rest) == 0 {
-					return nil, false
-				}
-				rest = rest[1:]
-			}
-		case operandsSkipped < w.skipOperands:
-			operandsSkipped++
-			rest = rest[1:]
-		default:
-			// First token that is not part of the wrapper's own
-			// arguments: this is the command being wrapped.
-			return rest, true
+	out := make([]safeCommand, 0, len(perms.SafeCommands))
+	for _, entry := range perms.SafeCommands {
+		argv := strings.Fields(entry)
+		if len(argv) == 0 {
+			continue
 		}
+		// Record what runs behind any wrappers, as every other list does.
+		argv, opaque, assigns := shell.ResolveArgv(argv)
+		if opaque || assigns {
+			continue
+		}
+		argv[0] = shell.NormalizeCommandName(argv[0])
+		out = append(out, safeCommand{
+			argv:          argv,
+			restrictFlags: true, // allowFlags is empty, so any flag fails.
+		})
 	}
-	// Wrapper with no inner command.
-	return nil, false
+	return out
 }
 
 // matches reports whether argv is an instance of this safe command form.
@@ -539,31 +561,6 @@ func (sc safeCommand) matches(argv []string) bool {
 		return false
 	}
 	rest := argv[len(sc.argv):]
-	// Operands become read-only patterns only in the presence of one of
-	// operandsWithFlags, which may come after the operand (`git tag v1
-	// --list` lists too), so settle that before walking the arguments.
-	allowOperands := sc.allowOperands
-	if !allowOperands && len(sc.operandsWithFlags) > 0 {
-		for i := 0; i < len(rest); i++ {
-			arg := rest[i]
-			if arg == "--" {
-				break
-			}
-			if !isFlag(arg) {
-				continue
-			}
-			if slices.Contains(sc.operandsWithFlags, flagName(arg)) {
-				allowOperands = true
-				break
-			}
-			// A value-taking flag eats the next token (`git branch
-			// --format -l <name>` creates, since `-l` is the format),
-			// so skip over it instead of mistaking it for a flag.
-			if slices.Contains(sc.valueFlags, flagName(arg)) && !strings.Contains(arg, "=") {
-				i++
-			}
-		}
-	}
 	operandsOnly := false
 	sawFlag := false
 	for _, arg := range rest {
@@ -584,7 +581,7 @@ func (sc safeCommand) matches(argv []string) bool {
 			sawFlag = true
 			continue
 		}
-		if !allowOperands {
+		if !sc.allowOperands {
 			return false
 		}
 	}
@@ -598,19 +595,33 @@ func isFlag(tok string) bool {
 	return len(tok) > 1 && strings.HasPrefix(tok, "-") && tok != "--"
 }
 
+// flagName strips any =value suffix from a flag token.
+func flagName(tok string) string {
+	name, _, _ := strings.Cut(tok, "=")
+	return name
+}
+
 // flagDenied reports whether tok is a denied flag, or carries one.
 //
 // A long flag matches by name, so `--output=x` is caught by an entry of
-// "--output". A short flag needs more than that: getopt accepts its value
-// attached (`date -s2020-01-01`) and accepts clusters (`date -us`), so
-// neither spelling is equal to "-s". Every character of a single-dash
-// token is therefore checked against the deny set.
+// "--output", and by any prefix of a name: getopt and git both accept an
+// unambiguous abbreviation, so `git grep --op=x` means
+// `--open-files-in-pager=x`. Every prefix is denied, not just the
+// unambiguous ones, which costs a prompt for a real option that happens to
+// be one, such as `git diff --text` beside --textconv. That is also right
+// for `git blame`, which has no --text and reads it as --textconv.
+//
+// A short flag needs more than that: getopt accepts its value attached
+// (`date -s2020-01-01`) and accepts clusters (`date -us`), so neither
+// spelling is equal to "-s". Every character of a single-dash token is
+// therefore checked against the deny set.
 func flagDenied(tok string, deny []string) bool {
-	if slices.Contains(deny, flagName(tok)) {
-		return true
+	name := flagName(tok)
+	if strings.HasPrefix(name, "--") {
+		return slices.ContainsFunc(deny, func(d string) bool { return strings.HasPrefix(d, name) })
 	}
-	if strings.HasPrefix(tok, "--") {
-		return false
+	if slices.Contains(deny, name) {
+		return true
 	}
 	for _, r := range tok[1:] {
 		if slices.Contains(deny, "-"+string(r)) {
@@ -618,13 +629,6 @@ func flagDenied(tok string, deny []string) bool {
 		}
 	}
 	return false
-}
-
-// flagName strips any =value suffix so `--format=%H` is matched by an
-// entry of "--format".
-func flagName(tok string) string {
-	name, _, _ := strings.Cut(tok, "=")
-	return name
 }
 
 // literalArgs converts parsed words to plain strings, reporting false if

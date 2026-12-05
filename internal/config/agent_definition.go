@@ -13,7 +13,7 @@ import (
 	"strings"
 	"sync"
 
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"github.com/invopop/jsonschema"
 
 	"github.com/charmbracelet/crush/internal/filepathext"
@@ -58,8 +58,7 @@ var agentIDPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 // builtinPromptIDs are the prompt templates a builtin: prompt can name.
 var builtinPromptIDs = []string{"coder", "plan", "task", "dispatch"}
 
-// readOnlyToolNames is the @read group: today's resolveReadOnlyTools
-// list.
+// readOnlyToolNames is the @read group.
 var readOnlyToolNames = []string{
 	"glob",
 	"grep",
@@ -343,11 +342,14 @@ func IsBuiltinAgentID(id string) bool {
 	return ok
 }
 
-// planToolNames is the plan agent's tool list, the literal behind
-// resolvePlanTools.
+// planToolNames is the plan agent's tool list.
 func planToolNames() []string {
 	return []string{
 		"agent",
+		"agent_dispatch",
+		"agent_send",
+		"agent_status",
+		"agent_stop",
 		"glob",
 		"grep",
 		"ls",

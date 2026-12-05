@@ -113,7 +113,7 @@ func (s *SkillItem) Render(width int) string {
 	}
 
 	info := strings.Join(parts, " ")
-	return renderItem(itemStyles, s.entry.Name, info, s.focused, width, s.cache, &s.m)
+	return renderCachedItem(itemStyles, s.entry.Name, info, s.focused, width, s.cache, &s.m)
 }
 
 // Skills is a dialog that lists discovered skills and provides reload/toggle actions.

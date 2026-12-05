@@ -83,9 +83,9 @@ func (c *coordinator) CancelDispatch(ctx context.Context, callerSessionID, ref s
 		return fmt.Errorf("dispatch %s already finished (%s); task sessions are never continuable — dispatch a new agent instead", entry.ID, entry.Status)
 	}
 
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	live := c.liveDispatches[entry.ID]
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	if live == nil {
 		// A non-terminal entry with no live run: a dispatch from an
 		// earlier process, or the window between the registry turning
@@ -135,9 +135,9 @@ func (c *coordinator) killDispatch(reg *dispatch.AgentRegistry, entryID, reason 
 		// host's canceler cannot reach it, and there is no local agent
 		// to fall back on. Callers record the reason first; recording it
 		// here too keeps a caller that did not from losing the kill.
-		c.dispatchMu.Lock()
+		c.liveDispatchMu.Lock()
 		live := c.liveDispatches[entryID]
-		c.dispatchMu.Unlock()
+		c.liveDispatchMu.Unlock()
 		if live != nil {
 			live.kill.kill(reason)
 		}
@@ -176,9 +176,9 @@ func (c *coordinator) killDispatch(reg *dispatch.AgentRegistry, entryID, reason 
 // cancel ends the rest. No-op when there is no live run (the dispatch
 // never started, or its teardown already ran).
 func (c *coordinator) cancelDispatchRun(entryID string) {
-	c.dispatchMu.Lock()
+	c.liveDispatchMu.Lock()
 	live := c.liveDispatches[entryID]
-	c.dispatchMu.Unlock()
+	c.liveDispatchMu.Unlock()
 	if live == nil {
 		return
 	}

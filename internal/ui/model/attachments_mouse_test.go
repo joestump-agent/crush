@@ -13,7 +13,7 @@ import (
 )
 
 type attachmentClickWorkspace struct {
-	historyWorkspace
+	*historyWorkspace
 }
 
 func (attachmentClickWorkspace) AgentIsReady() bool { return false }
@@ -22,7 +22,7 @@ func newAttachmentClickTestUI(t *testing.T) (*UI, int) {
 	t.Helper()
 
 	u := newTestUI()
-	u.com.Workspace = attachmentClickWorkspace{}
+	u.com.Workspace = attachmentClickWorkspace{historyWorkspace: &historyWorkspace{}}
 	u.dialog = dialog.NewOverlay()
 	sty := u.com.Styles.Attachments
 	renderer := attachments.NewRenderer(sty)

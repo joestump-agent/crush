@@ -12,7 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/charmbracelet/crush/internal/config"
@@ -345,7 +345,7 @@ func newWanderKillFixture(t *testing.T, model *scriptedModel, dispatchedSettings
 	t.Helper()
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	// Join every spawned dispatch goroutine — the delivery turn a
 	// completed run fires rides the spawn seam (#422) — before the
 	// TempDir removal: an unjoined turn keeps writing after the
@@ -439,8 +439,8 @@ func (f *wanderKillFixture) buildDispatched(t *testing.T, model fantasy.Language
 	}
 	dispatched := newTodoTestAgentOpts(t, f.env, model, settings, opts, extra...)
 	f.dispatched = dispatched
-	f.c.dispatchAgentBuilder = func(ctx context.Context, opts dispatchAgentOptions) (*dispatchedAgent, error) {
-		return &dispatchedAgent{
+	f.c.dispatchAgentBuilder = func(ctx context.Context, opts dispatchAgentOptions) (*dispatchAgent, error) {
+		return &dispatchAgent{
 			agent:       dispatched,
 			model:       Model{Model: model, CatwalkCfg: catwalkModelCfg()},
 			providerCfg: config.ProviderConfig{},
@@ -1313,7 +1313,7 @@ func TestWanderKill_ConfiguredKillEndToEnd(t *testing.T) {
 		"options": {"todo_enforcement": {"nudge_threshold": 1}},
 		"agents": {"worker": {"kill": {"after_ignored_nudges": 3}}}
 	}`), 0o644))
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	reapDispatchRuns(t, c)
 
 	settings := c.dispatchEnforcement(c.cfg.Config().Agents[config.AgentWorker])

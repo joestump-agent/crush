@@ -264,7 +264,8 @@ func TestTodoEnforcementConfigFromJSON(t *testing.T) {
 		var cfg TodoEnforcementConfig
 		err := json.Unmarshal([]byte(raw), &cfg)
 		require.Error(t, err, raw)
-		assert.True(t,
+		assert.True(
+			t,
 			strings.Contains(err.Error(), "want an integer") || strings.Contains(err.Error(), "invalid value"),
 			"got: %v", err,
 		)

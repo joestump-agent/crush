@@ -4,6 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
+
+	"github.com/charmbracelet/crush/internal/commands"
+	"github.com/charmbracelet/crush/internal/history"
+	"github.com/charmbracelet/crush/internal/lsp"
+	"github.com/charmbracelet/crush/internal/oauth"
+	"github.com/charmbracelet/crush/internal/skills"
+
+	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/proto"
+	"github.com/charmbracelet/crush/internal/question"
+	"github.com/charmbracelet/crush/internal/scheduler"
 
 	"github.com/charmbracelet/crush/internal/ui/textarea"
 
@@ -431,4 +443,212 @@ func TestHandleA2UIButtonClickedAssistantSurfaceWinsOverMCPProvenance(t *testing
 	require.Empty(t, ws.toolCalls,
 		"an assistant surface must never round-trip to an MCP server")
 	require.NotEmpty(t, ws.lastPrompt, "the submission must start an agent turn")
+}
+
+// Workspace methods these tests never drive, stubbed so the fake keeps
+// satisfying the interface as it grows.
+func (w *a2uiActionWorkspace) CreateSession(_ context.Context, _ string) (session.Session, error) {
+	return session.Session{}, nil
+}
+
+func (w *a2uiActionWorkspace) GetSession(_ context.Context, _ string) (session.Session, error) {
+	return session.Session{}, nil
+}
+
+func (w *a2uiActionWorkspace) ListSessions(_ context.Context) ([]session.Session, error) {
+	return nil, nil
+}
+
+func (w *a2uiActionWorkspace) ListChildSessions(_ context.Context, _ string) ([]session.Session, error) {
+	return nil, nil
+}
+
+func (w *a2uiActionWorkspace) ListAllChildSessions(_ context.Context) ([]session.Session, error) {
+	return nil, nil
+}
+
+func (w *a2uiActionWorkspace) SaveSession(_ context.Context, _ session.Session) (session.Session, error) {
+	return session.Session{}, nil
+}
+
+func (w *a2uiActionWorkspace) SetSessionChannel(_ context.Context, _ string, _ string) (session.Session, error) {
+	return session.Session{}, nil
+}
+func (w *a2uiActionWorkspace) DeleteSession(_ context.Context, _ string) error    { return nil }
+func (w *a2uiActionWorkspace) CreateAgentToolSessionID(_ string, _ string) string { return "" }
+func (w *a2uiActionWorkspace) ParseAgentToolSessionID(_ string) (string, string, bool) {
+	return "", "", false
+}
+func (w *a2uiActionWorkspace) SetCurrentSession(_ context.Context, _ string) error { return nil }
+func (w *a2uiActionWorkspace) ListMessages(_ context.Context, _ string) ([]message.Message, error) {
+	return nil, nil
+}
+
+func (w *a2uiActionWorkspace) ListUserMessages(_ context.Context, _ string) ([]message.Message, error) {
+	return nil, nil
+}
+
+func (w *a2uiActionWorkspace) ListAllUserMessages(_ context.Context) ([]message.Message, error) {
+	return nil, nil
+}
+func (w *a2uiActionWorkspace) RoutesChannelEvents() bool { return false }
+func (w *a2uiActionWorkspace) AgentRunChannel(_ context.Context, _ string, _ string, _ string, _ ...message.Attachment) error {
+	return nil
+}
+
+func (w *a2uiActionWorkspace) AgentRunShellCommand(_ context.Context, _ string, _ string, _ int, _ func(string), _ bool) (proto.ShellCommandResponse, error) {
+	return proto.ShellCommandResponse{}, nil
+}
+func (w *a2uiActionWorkspace) AgentIsBusy() bool                                { return false }
+func (w *a2uiActionWorkspace) AgentIsSessionBusy(_ string) bool                 { return false }
+func (w *a2uiActionWorkspace) AgentModel() workspace.AgentModel                 { return workspace.AgentModel{} }
+func (w *a2uiActionWorkspace) AgentQueuedPrompts(_ string) int                  { return 0 }
+func (w *a2uiActionWorkspace) AgentQueuedPromptsList(_ string) []string         { return nil }
+func (w *a2uiActionWorkspace) AgentRunningBackgroundJobs(_ string) int          { return 0 }
+func (w *a2uiActionWorkspace) AgentListCronTasks(_ string) []scheduler.Task     { return nil }
+func (w *a2uiActionWorkspace) AgentSetMain(_ string) error                      { return nil }
+func (w *a2uiActionWorkspace) AgentSummarize(_ context.Context, _ string) error { return nil }
+func (w *a2uiActionWorkspace) UpdateAgentModel(_ context.Context) error         { return nil }
+func (w *a2uiActionWorkspace) SetSessionModel(_ context.Context, _ string, _ config.SelectedModel) error {
+	return nil
+}
+
+func (w *a2uiActionWorkspace) AgentSessionStatus(_ string) (bool, workspace.AgentModel) {
+	return false, workspace.AgentModel{}
+}
+func (w *a2uiActionWorkspace) InitCoderAgent(_ context.Context) error               { return nil }
+func (w *a2uiActionWorkspace) InitCoderAgentNonInteractive(_ context.Context) error { return nil }
+func (w *a2uiActionWorkspace) GetDefaultSmallModel(_ string) config.SelectedModel {
+	return config.SelectedModel{}
+}
+func (w *a2uiActionWorkspace) PermissionGrant(_ permission.PermissionRequest) bool { return false }
+func (w *a2uiActionWorkspace) PermissionGrantPersistent(_ permission.PermissionRequest) bool {
+	return false
+}
+func (w *a2uiActionWorkspace) PermissionDeny(_ permission.PermissionRequest) bool { return false }
+func (w *a2uiActionWorkspace) PermissionMode() permission.PermissionMode {
+	return permission.PermissionModeNormal
+}
+
+func (w *a2uiActionWorkspace) HostContext(_ context.Context) (proto.HostContext, error) {
+	return proto.HostContext{}, nil
+}
+func (w *a2uiActionWorkspace) QuestionAnswer(_ string, _ []question.Answer) bool { return false }
+func (w *a2uiActionWorkspace) QuestionCancel(_ string) bool                      { return false }
+func (w *a2uiActionWorkspace) PinentryRespond(_ string, _ string) bool           { return false }
+func (w *a2uiActionWorkspace) PinentryCancel(_ string) bool                      { return false }
+func (w *a2uiActionWorkspace) SSHRespond(_ string, _ string) bool                { return false }
+func (w *a2uiActionWorkspace) SSHCancel(_ string) bool                           { return false }
+func (w *a2uiActionWorkspace) FileTrackerLastReadTime(_ context.Context, _ string, _ string) time.Time {
+	return time.Time{}
+}
+
+func (w *a2uiActionWorkspace) FileTrackerListReadFiles(_ context.Context, _ string) ([]string, error) {
+	return nil, nil
+}
+
+func (w *a2uiActionWorkspace) ListSessionHistory(_ context.Context, _ string) ([]history.File, error) {
+	return nil, nil
+}
+func (w *a2uiActionWorkspace) ListAgentTasks(_ string) []workspace.AgentTask { return nil }
+func (w *a2uiActionWorkspace) AgentTask(_ string) (workspace.AgentTask, bool) {
+	return workspace.AgentTask{}, false
+}
+
+func (w *a2uiActionWorkspace) AgentTaskByHandle(_ string, _ string) (workspace.AgentTask, bool) {
+	return workspace.AgentTask{}, false
+}
+
+func (w *a2uiActionWorkspace) SendAgentMessage(_ context.Context, _ string, _ string, _ string, _ []message.Attachment) error {
+	return nil
+}
+func (w *a2uiActionWorkspace) CancelAgentTask(_ context.Context, _ string) error { return nil }
+func (w *a2uiActionWorkspace) LSPGetStates() map[string]workspace.LSPClientInfo {
+	return map[string]workspace.LSPClientInfo{}
+}
+
+func (w *a2uiActionWorkspace) LSPGetDiagnosticCounts(_ string) lsp.DiagnosticCounts {
+	return lsp.DiagnosticCounts{}
+}
+func (w *a2uiActionWorkspace) ShouldOnboard() bool                         { return false }
+func (w *a2uiActionWorkspace) WorkingDir() string                          { return "" }
+func (w *a2uiActionWorkspace) GitBranch(_ context.Context) (string, error) { return "", nil }
+func (w *a2uiActionWorkspace) Resolver() config.VariableResolver           { return nil }
+func (w *a2uiActionWorkspace) LoadDiagnostics() []config.LoadDiagnostic    { return nil }
+func (w *a2uiActionWorkspace) UpdatePreferredModel(_ config.Scope, _ config.SelectedModelType, _ config.SelectedModel) error {
+	return nil
+}
+
+func (w *a2uiActionWorkspace) SetCompactMode(_ config.Scope, _ bool) error { return nil }
+
+func (w *a2uiActionWorkspace) SetProviderAPIKey(_ config.Scope, _ string, _ any) error { return nil }
+
+func (w *a2uiActionWorkspace) SetConfigField(_ config.Scope, _ string, _ any) error { return nil }
+
+func (w *a2uiActionWorkspace) SetConfigFields(_ config.Scope, _ map[string]any) error { return nil }
+
+func (w *a2uiActionWorkspace) RemoveConfigField(_ config.Scope, _ string) error { return nil }
+
+func (w *a2uiActionWorkspace) ImportCopilot() (*oauth.Token, bool) { return nil, false }
+
+func (w *a2uiActionWorkspace) RefreshOAuthToken(_ context.Context, _ config.Scope, _ string) error {
+	return nil
+}
+func (w *a2uiActionWorkspace) ProjectNeedsInitialization() (bool, error) { return false, nil }
+func (w *a2uiActionWorkspace) MarkProjectInitialized() error             { return nil }
+func (w *a2uiActionWorkspace) InitializePrompt() (string, error)         { return "", nil }
+func (w *a2uiActionWorkspace) ListSkills(_ context.Context) ([]skills.CatalogEntry, error) {
+	return nil, nil
+}
+
+func (w *a2uiActionWorkspace) ReadSkill(_ context.Context, _ string) ([]byte, skills.SkillReadResult, error) {
+	return nil, skills.SkillReadResult{}, nil
+}
+func (w *a2uiActionWorkspace) ReloadSkills() error                                 { return nil }
+func (w *a2uiActionWorkspace) ReloadModelDiscovery(_ context.Context) (int, error) { return 0, nil }
+func (w *a2uiActionWorkspace) GetSkillStates() []*skills.SkillState                { return nil }
+func (w *a2uiActionWorkspace) ReadMCPResource(_ context.Context, _ string, _ string) ([]workspace.MCPResourceContents, error) {
+	return nil, nil
+}
+
+func (w *a2uiActionWorkspace) ListMCPPrompts(_ context.Context) ([]commands.MCPPrompt, error) {
+	return nil, nil
+}
+
+func (w *a2uiActionWorkspace) GetMCPPrompt(_ string, _ string, _ map[string]string) (string, error) {
+	return "", nil
+}
+func (w *a2uiActionWorkspace) EnableDockerMCP(_ context.Context) error        { return nil }
+func (w *a2uiActionWorkspace) DisableDockerMCP() error                        { return nil }
+func (w *a2uiActionWorkspace) MCPReconnect(_ context.Context, _ string) error { return nil }
+func (w *a2uiActionWorkspace) MCPServersDisabled(_ context.Context) ([]string, error) {
+	return nil, nil
+}
+
+func (w *a2uiActionWorkspace) MCPSetServerDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
+}
+
+func (w *a2uiActionWorkspace) MCPSetServerConfigDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
+}
+
+func (w *a2uiActionWorkspace) MCPServersEnabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *a2uiActionWorkspace) MCPStartServer(_ context.Context, _ string) error { return nil }
+
+func (w *a2uiActionWorkspace) MCPAuthenticate(_ context.Context, _ string) error { return nil }
+
+func (w *a2uiActionWorkspace) MCPPendingAuth() []mcptools.PendingAuthServer { return nil }
+
+func (w *a2uiActionWorkspace) MCPAuthURL(_ string) string { return "" }
+
+func (w *a2uiActionWorkspace) SkillsDisabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *a2uiActionWorkspace) SkillSetDisabled(_ context.Context, _ string, _ bool) error { return nil }
+
+func (w *a2uiActionWorkspace) SkillsEnabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *a2uiActionWorkspace) SkillSetConfigDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
 }

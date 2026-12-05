@@ -91,7 +91,7 @@ func TestHighlightPromptTokensMultiline(t *testing.T) {
 func TestUserMessageRendersPromptTokens(t *testing.T) {
 	withKnownSkills(t, "code-review")
 
-	item := newTestUserItem("please /code-review @main.go", 0)
+	item := newTestChannelUserItem("please /code-review @main.go", 0)
 	item.sty = tokenTestStyles()
 
 	out := item.RawRender(80)

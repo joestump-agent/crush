@@ -6,190 +6,204 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/url"
+	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
-	"charm.land/catwalk/pkg/catwalk"
-	"charm.land/catwalk/pkg/embedded"
+	"charm.land/catwalk/v3/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/embedded"
 	"github.com/charmbracelet/crush/internal/discover"
 )
 
-// loadModelDiscoveryTimeout bounds each provider's model-discovery probe
-// during config load. It is per provider, not a budget shared across the
-// pass. Because the probes run concurrently, both designs start the same
-// clock and behave identically today: a shared deadline drops every
-// endpoint slower than the budget, not only the slowest one, so raising
-// the budget is what recovers a slow remote gateway. The per-provider
-// split is the structural guarantee for the day probing is staged or
-// throttled, when a shared budget would start to starve later probes.
-// Providers whose endpoints miss it are recorded on the store and can be
-// retried later via ReloadModelDiscovery.
-//
-// It is sized for a remote gateway on a poor link (LiteLLM and Hyper have
-// been measured at 10.5s and 6.7s respectively over hotel/boat wifi), not
-// for a healthy LAN. Because the probes are concurrent, the worst case it
-// adds to startup is one provider's timeout, not the sum.
-const loadModelDiscoveryTimeout = 15 * time.Second
+// discoveryProbeTimeout bounds the inline probe of a provider that has no
+// cached models yet.
+const discoveryProbeTimeout = 3 * time.Second
 
-// modelDiscoveryTimeout bounds each provider's probe on an interactive
-// model-discovery reload. Like loadModelDiscoveryTimeout it is per
-// provider.
-const modelDiscoveryTimeout = 15 * time.Second
+// discoveryJob is one custom provider whose models come from its /models
+// endpoint.
+type discoveryJob struct {
+	id           string
+	cfg          discover.Config
+	providerType string
+}
 
-// providerWantsDiscovery reports whether a custom provider consents to
-// model discovery. userModels is the provider's user-configured model
-// list: at load time that is pc.Models itself; on reload it is the list
-// the store recorded before load-time discovery merged endpoint models
-// into pc.Models.
-//
-// The consent model: a provider with a curated, non-empty models list is
-// never discovered unless it explicitly sets discover_models: true, and
-// an empty list implies consent unless discover_models: false opts out.
-// An interactive reload re-probes eligible providers but never widens
-// this consent.
-func providerWantsDiscovery(pc ProviderConfig, userModels []catwalk.Model) bool {
+// discoveredModels is the on-disk cache entry for one provider. BaseURL is
+// the unresolved config value, so pointing a provider elsewhere invalidates
+// its entry.
+type discoveredModels struct {
+	BaseURL string          `json:"base_url"`
+	Models  []catwalk.Model `json:"models"`
+}
+
+// discoveryJobs returns the custom providers that need model discovery:
+// enabled, with a base URL, and either opted in through discover_models or
+// lacking an explicit models list.
+func discoveryJobs(c *Config, known map[string]bool) []discoveryJob {
+	var jobs []discoveryJob
+	for id, pc := range c.Providers.Seq2() {
+		if known[id] || pc.Disable || pc.BaseURL == "" || pc.Catalog != nil {
+			continue
+		}
+		if !discoveryWanted(pc, pc.Models) {
+			continue
+		}
+		jobs = append(jobs, discoveryJob{
+			id:           id,
+			cfg:          discoveryConfig(id, pc),
+			providerType: string(cmp.Or(pc.Type, catwalk.TypeCompletions)),
+		})
+	}
+	return jobs
+}
+
+// discoveryWanted reports whether a custom provider consents to model
+// discovery. userModels is the provider's user-configured model list: at
+// load time that is pc.Models itself; on reload it is the list the store
+// recorded before load-time discovery merged endpoint models into
+// pc.Models. A provider with a curated, non-empty models list is never
+// discovered unless it sets discover_models: true, and an empty list
+// implies consent unless discover_models: false opts out.
+func discoveryWanted(pc ProviderConfig, userModels []catwalk.Model) bool {
 	if pc.AutoDiscoverModels != nil {
 		return *pc.AutoDiscoverModels
 	}
 	return len(userModels) == 0
 }
 
-// knownProviderNameSet returns the set of provider IDs treated as known
-// (non-custom) for discovery purposes. When disableDefaults is set every
-// provider is custom — matching configureProviders, which skips all
-// default providers under that option — so the set is empty.
-func knownProviderNameSet(known []catwalk.Provider, disableDefaults bool) map[string]bool {
-	names := make(map[string]bool, len(known))
-	if disableDefaults {
-		return names
+// discoveryConfig is the discovery request for one custom provider.
+func discoveryConfig(id string, pc ProviderConfig) discover.Config {
+	return discover.Config{
+		ID:           cmp.Or(pc.ID, id),
+		BaseURL:      pc.BaseURL,
+		APIKey:       pc.APIKey,
+		ExtraHeaders: pc.ExtraHeaders,
+		APIType:      string(cmp.Or(pc.Type, catwalk.TypeCompletions)),
 	}
-	for _, p := range known {
-		names[string(p.ID)] = true
-	}
-	return names
 }
 
-// embeddedCatalog indexes the catwalk catalog bundled with Crush by
-// provider ID. It is parsed once, on first use.
-var embeddedCatalog = sync.OnceValue(func() map[string]catwalk.Provider {
-	all := embedded.GetAll()
-	index := make(map[string]catwalk.Provider, len(all))
-	for _, p := range all {
-		index[string(p.ID)] = p
+// resolveDiscoveredModels returns each job's models: cached ones as is, for
+// RefreshCatalogs to update later, and the rest probed inline. A failed probe
+// is cached as empty so an unreachable host only delays the first startup.
+func (s *ConfigStore) resolveDiscoveredModels(ctx context.Context, jobs []discoveryJob, resolver VariableResolver) map[string][]catwalk.Model {
+	found := make(map[string][]catwalk.Model, len(jobs))
+	var cached, misses []discoveryJob
+	for _, job := range jobs {
+		if models, ok := s.cachedModels(job); ok {
+			found[job.id] = models
+			cached = append(cached, job)
+			continue
+		}
+		misses = append(misses, job)
 	}
-	return index
-})
+	s.cachedDiscovery = cached
 
-// catalogModels returns the catalog models describing a custom provider's
-// discovered models, or nil when Crush has no catalog for it. A custom
-// provider is matched to a catalog entry by ID, the same key the
-// coordinator already uses for provider-specific request handling, and
-// only when both speak the same API type: metadata for one wire protocol
-// (Gemini's native API, say) does not describe another (its
-// OpenAI-compatible endpoint).
-//
-// Catalogs come from catwalk's embedded snapshot: under
-// disable_default_providers Crush never contacts catwalk, and filling in
-// metadata is no reason to start. Providers with a live feed of their own
-// (Hyper) register an ID-keyed enricher instead, which runs earlier in
-// the pipeline and wins because both stages only fill zero fields.
-func catalogModels(providerID string, providerType catwalk.Type) []catwalk.Model {
-	p, ok := embeddedCatalog()[providerID]
-	if !ok || p.Type != providerType {
-		return nil
+	probeCtx, cancel := context.WithTimeout(ctx, discoveryProbeTimeout)
+	defer cancel()
+	probed := s.probeAndCache(probeCtx, misses, resolver)
+	for _, job := range misses {
+		models, ok := probed[job.id]
+		if !ok {
+			s.cacheModels(job, nil)
+			continue
+		}
+		found[job.id] = models
 	}
-	return p.Models
+	return found
 }
 
-// discoverProviderModels runs model discovery concurrently for the custom
-// (non-known) candidates that are eligible for it (see
-// providerWantsDiscovery). Each candidate's Models field must hold only
-// its user-configured models; those are passed to discovery as the
-// existing set, so they always survive and take precedence over endpoint
-// models. It returns the discovered model lists and the per-provider
-// discovery errors, both keyed by provider ID. A provider that succeeds
-// but reports no models gets a results entry with an empty list.
-//
-// perProviderTimeout bounds each provider's probe independently, so one
-// slow endpoint cannot consume another's budget. The caller's ctx still
-// cancels the whole pass.
-func discoverProviderModels(
-	ctx context.Context,
-	candidates map[string]ProviderConfig,
-	knownProviderNames map[string]bool,
-	resolver VariableResolver,
-	perProviderTimeout time.Duration,
-) (map[string][]catwalk.Model, map[string]error) {
-	results := make(map[string][]catwalk.Model)
-	errs := make(map[string]error)
+// probeAndCache discovers models for jobs concurrently and caches every
+// non-empty result. Failures are logged and left out of the returned map.
+func (s *ConfigStore) probeAndCache(ctx context.Context, jobs []discoveryJob, resolver VariableResolver) map[string][]catwalk.Model {
+	found := make(map[string][]catwalk.Model, len(jobs))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-
-	for id, pc := range candidates {
-		if knownProviderNames[id] {
-			continue
-		}
-		if pc.Disable || pc.BaseURL == "" {
-			continue
-		}
-		if !providerWantsDiscovery(pc, pc.Models) {
-			continue
-		}
-
-		providerID := cmp.Or(pc.ID, id)
-		providerType := cmp.Or(pc.Type, catwalk.TypeOpenAICompat)
-		cfg := discover.Config{
-			ID:             providerID,
-			BaseURL:        pc.BaseURL,
-			APIKey:         pc.APIKey,
-			ExtraHeaders:   pc.ExtraHeaders,
-			APIType:        string(providerType),
-			ExistingModels: pc.Models,
-		}
+	for _, job := range jobs {
 		wg.Go(func() {
-			// Each provider gets its own deadline. Enrichment and the
-			// catalog lookup share it with the probe: together they are
-			// this provider's budget.
-			pctx, pcancel := context.WithTimeout(ctx, perProviderTimeout)
-			defer pcancel()
-
-			models, err := discover.DiscoverModels(pctx, cfg, resolver)
+			models, err := discover.DiscoverModels(ctx, job.cfg, resolver)
 			if err != nil {
-				slog.Warn("Model discovery failed", "provider", id, "error", err)
-				mu.Lock()
-				errs[id] = err
-				mu.Unlock()
+				slog.Warn("Model discovery failed", "provider", job.id, "error", err)
 				return
 			}
-			if len(models) > 0 {
-				if enricher := discover.GetEnricher(providerID, string(providerType)); enricher != nil {
-					models, _ = enricher.EnrichModels(pctx, cfg, resolver, models)
-				}
-				models = discover.MergeCatalog(models, catalogModels(providerID, providerType))
+			if len(models) == 0 {
+				return
 			}
+			models = enrichModels(ctx, job, resolver, models)
+			slog.Info("Discovered models for provider", "provider", job.id, "count", len(models))
+			s.cacheModels(job, models)
 			mu.Lock()
-			results[id] = models
+			found[job.id] = models
 			mu.Unlock()
 		})
 	}
 	wg.Wait()
-	return results, errs
+	return found
 }
+
+// discoveryCachePath is empty when the store has no data directory, which
+// disables the cache.
+func (s *ConfigStore) discoveryCachePath(providerID string) string {
+	if s.globalDataPath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(s.globalDataPath), "discovered_models", url.PathEscape(providerID)+".json")
+}
+
+func (s *ConfigStore) cachedModels(job discoveryJob) ([]catwalk.Model, bool) {
+	path := s.discoveryCachePath(job.id)
+	if path == "" {
+		return nil, false
+	}
+	entry, _, err := newCache[discoveredModels](path).Get()
+	if err != nil || entry.BaseURL != job.cfg.BaseURL {
+		return nil, false
+	}
+	return entry.Models, true
+}
+
+func (s *ConfigStore) cacheModels(job discoveryJob, models []catwalk.Model) {
+	path := s.discoveryCachePath(job.id)
+	if path == "" {
+		return
+	}
+	entry := discoveredModels{BaseURL: job.cfg.BaseURL, Models: models}
+	if err := newCache[discoveredModels](path).Store(entry); err != nil {
+		slog.Warn("Failed to cache discovered models", "provider", job.id, "error", err)
+	}
+}
+
+// mergeModels appends the discovered models whose IDs the config does not
+// already list; models from the config win.
+func mergeModels(configured, discovered []catwalk.Model) []catwalk.Model {
+	listed := make(map[string]bool, len(configured))
+	for _, m := range configured {
+		listed[m.ID] = true
+	}
+	merged := slices.Clone(configured)
+	for _, m := range discovered {
+		if !listed[m.ID] {
+			merged = append(merged, m)
+		}
+	}
+	return merged
+}
+
+// modelDiscoveryTimeout bounds each provider's probe on an interactive
+// model-discovery reload. It is per provider, so one slow endpoint
+// cannot consume another's budget, and sized for a remote gateway on a
+// poor link rather than a healthy LAN.
+const modelDiscoveryTimeout = 15 * time.Second
 
 // ReloadModelDiscovery re-runs model discovery for every custom provider
 // eligible for it and merges the results into the in-memory config. It
 // returns the number of models added across all providers.
 //
-// Eligibility matches load exactly (see providerWantsDiscovery): a reload
-// never widens consent, it only re-probes providers load would have
-// probed — including providers load dropped because discovery failed and
-// they had no user-specified models (e.g. Crush started before Ollama),
-// which are resurrected here when their endpoint comes back.
-//
-// Discovered models are intentionally not persisted to disk: like the
-// discovery that runs during load, they are recomputed from the live
-// provider endpoints each time. This lets a running Crush pick up models
-// that appeared after startup (e.g. an `ollama pull`) without a restart.
+// Eligibility matches load exactly (see discoveryWanted): a reload never
+// widens consent, it only re-probes providers load would have probed,
+// including providers load dropped because discovery failed and they
+// had no user-specified models (e.g. Crush started before Ollama), which
+// are resurrected here when their endpoint comes back.
 //
 // The network I/O runs without holding writeMu so config mutators (e.g.
 // model selection) are never blocked behind slow provider endpoints. The
@@ -208,11 +222,12 @@ func (s *ConfigStore) ReloadModelDiscovery(ctx context.Context) (int, error) {
 	failed := maps.Clone(s.failedDiscoveryProviders)
 	s.writeMu.Unlock()
 
-	var disableDefaults bool
-	if cfg.Options != nil {
-		disableDefaults = cfg.Options.DisableDefaultProviders
+	known := make(map[string]bool, len(s.knownProviders))
+	if cfg.Options == nil || !cfg.Options.DisableDefaultProviders {
+		for _, p := range s.knownProviders {
+			known[string(p.ID)] = true
+		}
 	}
-	known := knownProviderNameSet(s.knownProviders, disableDefaults)
 
 	// Build the candidate set from the live providers plus the ones load
 	// dropped after failed discovery. Models is seeded with the recorded
@@ -232,9 +247,27 @@ func (s *ConfigStore) ReloadModelDiscovery(ctx context.Context) (int, error) {
 		}
 	}
 
-	results, errs := discoverProviderModels(ctx, candidates, known, s.resolver, modelDiscoveryTimeout)
-	if len(errs) > 0 && len(results) == 0 {
-		return 0, fmt.Errorf("model discovery failed for all %d eligible providers", len(errs))
+	var jobs []discoveryJob
+	for id, pc := range candidates {
+		if known[id] || pc.Disable || pc.BaseURL == "" || pc.Catalog != nil {
+			continue
+		}
+		if !discoveryWanted(pc, pc.Models) {
+			continue
+		}
+		cfg := discoveryConfig(id, pc)
+		// The user's own models ride along, so they always survive and
+		// take precedence over endpoint models.
+		cfg.ExistingModels = pc.Models
+		jobs = append(jobs, discoveryJob{
+			id:           id,
+			cfg:          cfg,
+			providerType: string(cmp.Or(pc.Type, catwalk.TypeCompletions)),
+		})
+	}
+	results, failures := s.rediscover(ctx, jobs, s.Resolver(), modelDiscoveryTimeout)
+	if len(jobs) > 0 && failures == len(jobs) {
+		return 0, fmt.Errorf("model discovery failed for all %d eligible providers", failures)
 	}
 
 	added := 0
@@ -245,7 +278,7 @@ func (s *ConfigStore) ReloadModelDiscovery(ctx context.Context) (int, error) {
 			}
 			// Re-read the provider fresh under writeMu and write only
 			// the merged Models onto it, so concurrent changes to other
-			// fields (OAuth tokens, header edits, …) are not clobbered.
+			// fields (OAuth tokens, header edits, ...) are not clobbered.
 			pc, ok := c.Providers.Get(id)
 			if !ok {
 				// Resurrect a provider dropped at load. writeMu is
@@ -283,4 +316,83 @@ func (s *ConfigStore) ReloadModelDiscovery(ctx context.Context) (int, error) {
 		}
 	})
 	return added, nil
+}
+
+// rediscover probes every job concurrently, each under its own
+// perProviderTimeout so one slow endpoint cannot consume another's
+// budget, and caches every non-empty result. It returns the found models
+// by provider and the number of providers whose probe failed or reported
+// nothing.
+func (s *ConfigStore) rediscover(ctx context.Context, jobs []discoveryJob, resolver VariableResolver, perProviderTimeout time.Duration) (map[string][]catwalk.Model, int) {
+	found := make(map[string][]catwalk.Model, len(jobs))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		wg.Go(func() {
+			probeCtx, cancel := context.WithTimeout(ctx, perProviderTimeout)
+			defer cancel()
+
+			models, err := discover.DiscoverModels(probeCtx, job.cfg, resolver)
+			if err != nil {
+				slog.Warn("Model discovery failed", "provider", job.id, "error", err)
+				mu.Lock()
+				found[job.id] = nil
+				mu.Unlock()
+				return
+			}
+			if len(models) > 0 {
+				models = enrichModels(probeCtx, job, resolver, models)
+				s.cacheModels(job, models)
+			}
+			mu.Lock()
+			found[job.id] = models
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+
+	failures := 0
+	for _, models := range found {
+		if len(models) == 0 {
+			failures++
+		}
+	}
+	return found, failures
+}
+
+// enrichModels describes the discovered models: the provider's enricher
+// fills what its richer endpoints know, then the embedded catwalk catalog
+// fills whatever both leave unset for a custom provider named after a
+// catalog provider (a "zai" or "hyper" entry under
+// disable_default_providers), whose bare /models IDs would otherwise run
+// with no context window and no reasoning settings.
+func enrichModels(ctx context.Context, job discoveryJob, resolver VariableResolver, models []catwalk.Model) []catwalk.Model {
+	if enricher := discover.GetEnricher(job.cfg.ID, job.providerType); enricher != nil {
+		models, _ = enricher.EnrichModels(ctx, job.cfg, resolver, models)
+	}
+	return discover.MergeCatalog(models, catalogModels(job.cfg.ID, catwalk.Type(job.providerType)))
+}
+
+// embeddedCatalog indexes the catwalk catalog bundled with Crush by
+// provider ID. It is parsed once, on first use.
+var embeddedCatalog = sync.OnceValue(func() map[string]catwalk.Provider {
+	all := embedded.GetAll()
+	index := make(map[string]catwalk.Provider, len(all))
+	for _, p := range all {
+		index[string(p.ID)] = p
+	}
+	return index
+})
+
+// catalogModels returns the catalog models describing a custom provider's
+// discovered models, or nil when Crush has no catalog for it. A custom
+// provider is matched to a catalog entry by ID, and only when both speak
+// the same API type: metadata for one wire protocol (Gemini's native
+// API, say) does not describe another (its OpenAI-compatible endpoint).
+func catalogModels(providerID string, providerType catwalk.Type) []catwalk.Model {
+	p, ok := embeddedCatalog()[providerID]
+	if !ok || p.Type != providerType {
+		return nil
+	}
+	return p.Models
 }

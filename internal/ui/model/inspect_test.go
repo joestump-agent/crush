@@ -15,6 +15,14 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/charmbracelet/crush/internal/commands"
+	"github.com/charmbracelet/crush/internal/oauth"
+	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/proto"
+	"github.com/charmbracelet/crush/internal/question"
+	"github.com/charmbracelet/crush/internal/skills"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
@@ -133,12 +141,16 @@ func (w *inspectWorkspace) AgentIsReady() bool { return true }
 
 // MCPGetStates satisfies the session-load MCP refresh upstream schedules
 // (requestMCPRefresh); inspect tests have no MCP servers.
-func (w *inspectWorkspace) MCPGetStates() map[string]mcp.ClientInfo          { return nil }
-func (w *inspectWorkspace) AgentIsBusy() bool                                { return false }
-func (w *inspectWorkspace) AgentIsSessionBusy(string) bool                   { return false }
-func (w *inspectWorkspace) AgentReadyErr() error                             { return nil }
-func (w *inspectWorkspace) PermissionSkipRequests() bool                     { return false }
-func (w *inspectWorkspace) AgentModel() workspace.AgentModel                 { return workspace.AgentModel{} }
+func (w *inspectWorkspace) MCPGetStates() map[string]mcp.ClientInfo { return nil }
+func (w *inspectWorkspace) AgentIsBusy() bool                       { return false }
+func (w *inspectWorkspace) AgentIsSessionBusy(string) bool          { return false }
+func (w *inspectWorkspace) AgentReadyErr() error                    { return nil }
+func (w *inspectWorkspace) PermissionSkipRequests() bool            { return false }
+func (w *inspectWorkspace) AgentModel() workspace.AgentModel        { return workspace.AgentModel{} }
+
+func (w *inspectWorkspace) AgentSessionStatus(string) (bool, workspace.AgentModel) {
+	return false, workspace.AgentModel{}
+}
 func (w *inspectWorkspace) AgentQueuedPrompts(string) int                    { return 0 }
 func (w *inspectWorkspace) AgentQueuedPromptsList(string) []string           { return nil }
 func (w *inspectWorkspace) AgentListCronTasks(string) []scheduler.Task       { return nil }
@@ -639,7 +651,7 @@ func TestInspectEscAlwaysLeaves(t *testing.T) {
 		m.keyenh = tea.KeyboardEnhancementsMsg{Flags: flags}
 		m.agentReady = true
 		m.agentBusyCache.val = true
-		m.promptQueue = promptQueue
+		m.promptQueue.SetFetched(make([]string, promptQueue))
 		addChild(ws, inspectChildID, inspectParentID, "Dispatched Agent", inspectChildMessages()...)
 		runInspectCmds(m, m.enterInspect(agentBlockRef{sessionID: inspectChildID}))
 		require.True(t, m.isInspecting())
@@ -1292,4 +1304,156 @@ func TestInspectFailedExitClearsPendingWindow(t *testing.T) {
 	require.False(t, m.isInspecting())
 	require.NotNil(t, m.chat.MessageItem(parentMessageID(0)),
 		"a later exit must restore the parent transcript")
+}
+
+// Workspace methods these tests never drive, stubbed so the fake keeps
+// satisfying the interface as it grows.
+func (w *inspectWorkspace) CreateSession(_ context.Context, _ string) (session.Session, error) {
+	return session.Session{}, nil
+}
+
+func (w *inspectWorkspace) ListSessions(_ context.Context) ([]session.Session, error) {
+	return nil, nil
+}
+
+func (w *inspectWorkspace) ListChildSessions(_ context.Context, _ string) ([]session.Session, error) {
+	return nil, nil
+}
+
+func (w *inspectWorkspace) ListAllChildSessions(_ context.Context) ([]session.Session, error) {
+	return nil, nil
+}
+
+func (w *inspectWorkspace) SaveSession(_ context.Context, _ session.Session) (session.Session, error) {
+	return session.Session{}, nil
+}
+
+func (w *inspectWorkspace) SetSessionChannel(_ context.Context, _ string, _ string) (session.Session, error) {
+	return session.Session{}, nil
+}
+func (w *inspectWorkspace) DeleteSession(_ context.Context, _ string) error { return nil }
+func (w *inspectWorkspace) RoutesChannelEvents() bool                       { return false }
+func (w *inspectWorkspace) AgentRunChannel(_ context.Context, _ string, _ string, _ string, _ ...message.Attachment) error {
+	return nil
+}
+
+func (w *inspectWorkspace) AgentRunShellCommand(_ context.Context, _ string, _ string, _ int, _ func(string), _ bool) (proto.ShellCommandResponse, error) {
+	return proto.ShellCommandResponse{}, nil
+}
+func (w *inspectWorkspace) AgentRunningBackgroundJobs(_ string) int          { return 0 }
+func (w *inspectWorkspace) AgentSetMain(_ string) error                      { return nil }
+func (w *inspectWorkspace) AgentSummarize(_ context.Context, _ string) error { return nil }
+func (w *inspectWorkspace) UpdateAgentModel(_ context.Context) error         { return nil }
+func (w *inspectWorkspace) SetSessionModel(_ context.Context, _ string, _ config.SelectedModel) error {
+	return nil
+}
+func (w *inspectWorkspace) InitCoderAgent(_ context.Context) error               { return nil }
+func (w *inspectWorkspace) InitCoderAgentNonInteractive(_ context.Context) error { return nil }
+func (w *inspectWorkspace) GetDefaultSmallModel(_ string) config.SelectedModel {
+	return config.SelectedModel{}
+}
+func (w *inspectWorkspace) PermissionGrant(_ permission.PermissionRequest) bool { return false }
+func (w *inspectWorkspace) PermissionGrantPersistent(_ permission.PermissionRequest) bool {
+	return false
+}
+func (w *inspectWorkspace) PermissionDeny(_ permission.PermissionRequest) bool { return false }
+func (w *inspectWorkspace) PermissionMode() permission.PermissionMode {
+	return permission.PermissionModeNormal
+}
+
+func (w *inspectWorkspace) HostContext(_ context.Context) (proto.HostContext, error) {
+	return proto.HostContext{}, nil
+}
+func (w *inspectWorkspace) QuestionAnswer(_ string, _ []question.Answer) bool { return false }
+func (w *inspectWorkspace) QuestionCancel(_ string) bool                      { return false }
+func (w *inspectWorkspace) PinentryRespond(_ string, _ string) bool           { return false }
+func (w *inspectWorkspace) PinentryCancel(_ string) bool                      { return false }
+func (w *inspectWorkspace) SSHRespond(_ string, _ string) bool                { return false }
+func (w *inspectWorkspace) SSHCancel(_ string) bool                           { return false }
+func (w *inspectWorkspace) FileTrackerLastReadTime(_ context.Context, _ string, _ string) time.Time {
+	return time.Time{}
+}
+func (w *inspectWorkspace) ListAgentTasks(_ string) []workspace.AgentTask { return nil }
+func (w *inspectWorkspace) AgentTaskByHandle(_ string, _ string) (workspace.AgentTask, bool) {
+	return workspace.AgentTask{}, false
+}
+
+func (w *inspectWorkspace) SendAgentMessage(_ context.Context, _ string, _ string, _ string, _ []message.Attachment) error {
+	return nil
+}
+func (w *inspectWorkspace) CancelAgentTask(_ context.Context, _ string) error { return nil }
+func (w *inspectWorkspace) ShouldOnboard() bool                               { return false }
+func (w *inspectWorkspace) GitBranch(_ context.Context) (string, error)       { return "", nil }
+func (w *inspectWorkspace) Resolver() config.VariableResolver                 { return nil }
+func (w *inspectWorkspace) LoadDiagnostics() []config.LoadDiagnostic          { return nil }
+func (w *inspectWorkspace) UpdatePreferredModel(_ config.Scope, _ config.SelectedModelType, _ config.SelectedModel) error {
+	return nil
+}
+func (w *inspectWorkspace) SetCompactMode(_ config.Scope, _ bool) error             { return nil }
+func (w *inspectWorkspace) SetProviderAPIKey(_ config.Scope, _ string, _ any) error { return nil }
+func (w *inspectWorkspace) SetConfigField(_ config.Scope, _ string, _ any) error    { return nil }
+func (w *inspectWorkspace) SetConfigFields(_ config.Scope, _ map[string]any) error  { return nil }
+func (w *inspectWorkspace) RemoveConfigField(_ config.Scope, _ string) error        { return nil }
+func (w *inspectWorkspace) ImportCopilot() (*oauth.Token, bool)                     { return nil, false }
+
+func (w *inspectWorkspace) RefreshOAuthToken(_ context.Context, _ config.Scope, _ string) error {
+	return nil
+}
+func (w *inspectWorkspace) ProjectNeedsInitialization() (bool, error) { return false, nil }
+func (w *inspectWorkspace) MarkProjectInitialized() error             { return nil }
+func (w *inspectWorkspace) InitializePrompt() (string, error)         { return "", nil }
+func (w *inspectWorkspace) ListSkills(_ context.Context) ([]skills.CatalogEntry, error) {
+	return nil, nil
+}
+
+func (w *inspectWorkspace) ReadSkill(_ context.Context, _ string) ([]byte, skills.SkillReadResult, error) {
+	return nil, skills.SkillReadResult{}, nil
+}
+func (w *inspectWorkspace) ReloadSkills() error                                 { return nil }
+func (w *inspectWorkspace) ReloadModelDiscovery(_ context.Context) (int, error) { return 0, nil }
+func (w *inspectWorkspace) GetSkillStates() []*skills.SkillState                { return nil }
+func (w *inspectWorkspace) ReadMCPResource(_ context.Context, _ string, _ string) ([]workspace.MCPResourceContents, error) {
+	return nil, nil
+}
+
+func (w *inspectWorkspace) ListMCPPrompts(_ context.Context) ([]commands.MCPPrompt, error) {
+	return nil, nil
+}
+
+func (w *inspectWorkspace) CallMCPTool(_ context.Context, _ string, _ string, _ map[string]any) (workspace.MCPToolCallResult, error) {
+	return workspace.MCPToolCallResult{}, nil
+}
+
+func (w *inspectWorkspace) GetMCPPrompt(_ string, _ string, _ map[string]string) (string, error) {
+	return "", nil
+}
+func (w *inspectWorkspace) EnableDockerMCP(_ context.Context) error                { return nil }
+func (w *inspectWorkspace) DisableDockerMCP() error                                { return nil }
+func (w *inspectWorkspace) MCPReconnect(_ context.Context, _ string) error         { return nil }
+func (w *inspectWorkspace) MCPServersDisabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *inspectWorkspace) MCPSetServerDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
+}
+
+func (w *inspectWorkspace) MCPSetServerConfigDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
+}
+
+func (w *inspectWorkspace) MCPServersEnabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *inspectWorkspace) MCPStartServer(_ context.Context, _ string) error { return nil }
+
+func (w *inspectWorkspace) MCPAuthenticate(_ context.Context, _ string) error { return nil }
+
+func (w *inspectWorkspace) MCPPendingAuth() []mcp.PendingAuthServer            { return nil }
+func (w *inspectWorkspace) MCPAuthURL(_ string) string                         { return "" }
+func (w *inspectWorkspace) SkillsDisabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *inspectWorkspace) SkillSetDisabled(_ context.Context, _ string, _ bool) error { return nil }
+
+func (w *inspectWorkspace) SkillsEnabled(_ context.Context) ([]string, error) { return nil, nil }
+
+func (w *inspectWorkspace) SkillSetConfigDisabled(_ context.Context, _ string, _ bool) error {
+	return nil
 }

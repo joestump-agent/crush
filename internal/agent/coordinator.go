@@ -20,7 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/agent/hyper"
 	"github.com/charmbracelet/crush/internal/agent/notify"
@@ -28,12 +28,15 @@ import (
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/discover"
 	"github.com/charmbracelet/crush/internal/dispatch"
 	"github.com/charmbracelet/crush/internal/event"
 	"github.com/charmbracelet/crush/internal/filetracker"
+	"github.com/charmbracelet/crush/internal/gateway"
 	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/hooks"
+	"github.com/charmbracelet/crush/internal/httpx"
 	"github.com/charmbracelet/crush/internal/log"
 	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/message"
@@ -41,6 +44,7 @@ import (
 	"github.com/charmbracelet/crush/internal/oauth/copilot"
 	openaioauth "github.com/charmbracelet/crush/internal/oauth/openai"
 	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/proto"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/scheduler"
@@ -49,6 +53,7 @@ import (
 	"github.com/charmbracelet/crush/internal/skills"
 	"github.com/charmbracelet/crush/internal/symbols"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 
 	"charm.land/fantasy/providers/anthropic"
 	"charm.land/fantasy/providers/azure"
@@ -65,68 +70,65 @@ import (
 // Coordinator errors.
 var (
 	errCoderAgentNotConfigured    = errors.New("coder agent not configured")
+	errPlanAgentNotConfigured     = errors.New("plan agent not configured")
 	errMainAgentNotFound          = errors.New("main agent not found")
 	errModelProviderNotConfigured = errors.New("model provider not configured")
+	errModelNotSelected           = errors.New("model not selected")
 	errModelNotFound              = errors.New("model not found in provider config")
-	errLargeModelNotSelected      = errors.New("large model not selected")
-	errSmallModelNotSelected      = errors.New("small model not selected")
 )
 
-// Copilot models that use the Responses API instead of Chat Completions.
-var copilotResponsesModels = map[string]bool{
-	"gpt-5.2":       true,
-	"gpt-5.2-codex": true,
-	"gpt-5.3-codex": true,
-	"gpt-5.4":       true,
-	"gpt-5.4-mini":  true,
-	"gpt-5.5":       true,
-	"gpt-5-mini":    true,
-	"gpt-5.6-luna":  true,
-	"gpt-5.6-terra": true,
-	"gpt-5.6-sol":   true,
-	"gpt-6-astra":   true,
-	"grok-4.5":      true,
-	"grok-4.6":      true,
-}
+// aheadRefreshTimeout bounds an OAuth renewal that runs ahead of expiry.
+// It is detached from the turn, so nothing else would ever stop it.
+const aheadRefreshTimeout = 2 * time.Minute
 
-// OpenCode models that use the Anthropic Messages API instead of Chat
-// Completions. Which endpoint serves each model differs per provider, see
-// https://opencode.ai/docs/zen and https://opencode.ai/docs/go.
-func isOpenCodeMessagesModel(providerID, modelID string) bool {
-	switch providerID {
-	case string(catwalk.InferenceProviderOpenCodeGo):
-		return strings.HasPrefix(modelID, "minimax-") ||
-			strings.HasPrefix(modelID, "qwen3.6-") ||
-			strings.HasPrefix(modelID, "qwen3.7-") ||
-			strings.HasPrefix(modelID, "qwen3.8-")
-	case string(catwalk.InferenceProviderOpenCodeZen):
-		return strings.HasPrefix(modelID, "claude-") ||
-			strings.HasPrefix(modelID, "qwen3.5-") ||
-			strings.HasPrefix(modelID, "qwen3.6-") ||
-			strings.HasPrefix(modelID, "qwen3.7-") ||
-			strings.HasPrefix(modelID, "qwen3.8-")
+// backgroundRefreshShutdownWait bounds how long shutdown waits for an
+// ahead-of-time OAuth renewal to save its result. Shutdown cancels a
+// renewal that has not reached the provider yet, so the wait only matters
+// for one whose exchange is already in flight, and it has to cover that
+// exchange plus the write to disk.
+const backgroundRefreshShutdownWait = config.TokenExchangeTimeout + 5*time.Second
+
+// servingProvider returns the fantasy provider package that serves the
+// given provider and model. Providers with bespoke SDKs (Bedrock, Azure,
+// Google, Vertex AI, OpenRouter, Vercel, Hyper) are selected by ID;
+// everything else, gateways like Copilot and OpenCode included, is
+// determined by the catwalk type, which describes the API endpoint
+// format the model speaks and so the key its provider options are read
+// from.
+func servingProvider(providerCfg config.ProviderConfig, model catwalk.Model) string {
+	switch providerCfg.ID {
+	case string(catwalk.InferenceProviderBedrock), string(catwalk.InferenceProviderBedrockEurope):
+		return bedrock.Name
+	case string(catwalk.InferenceProviderAzure):
+		return azure.Name
+	case string(catwalk.InferenceProviderGemini), string(catwalk.InferenceProviderVertexAI):
+		return google.Name
+	case string(catwalk.InferenceProviderOpenRouter):
+		return openrouter.Name
+	case string(catwalk.InferenceProviderVercel):
+		return vercel.Name
+	case hyper.Name:
+		return hyper.Name
 	}
-	return false
-}
 
-// OpenCode models that use the OpenAI Responses API instead of Chat
-// Completions. See https://opencode.ai/docs/zen and https://opencode.ai/docs/go.
-func isOpenCodeResponsesModel(modelID string) bool {
-	return strings.HasPrefix(modelID, "gpt-") ||
-		strings.HasPrefix(modelID, "grok-") ||
-		strings.HasPrefix(modelID, "muse-spark-")
+	switch model.EffectiveType(providerCfg.Type) {
+	case catwalk.TypeResponses:
+		return openai.Name
+	case catwalk.TypeMessages:
+		return anthropic.Name
+	case catwalk.TypeCompletions:
+		return openaicompat.Name
+	default:
+		// Custom provider types (litellm, ollama, lmstudio, ...) are
+		// handled by the caller through IsKnownCustomProvider.
+		return string(providerCfg.Type)
+	}
 }
 
 type Coordinator interface {
 	SetMainAgent(agentName string) error
-	// SetInteractive flips the coordinator between the interactive and
-	// non-interactive tool palettes in place (#420): the question,
-	// dispatch, message_agent and cancel tools follow the flag in
-	// buildTools. A re-init after a new client attach calls it instead
-	// of rebuilding the coordinator, so the dispatch registry, the
-	// injection targets, the cron scheduler and the sweep survive.
-	// Same-mode calls are a no-op; the last attach decides the mode.
-	SetInteractive(ctx context.Context, interactive bool) error
+	// MainAgent names the current main agent, as last set by SetMainAgent.
+	MainAgent() string
 	Run(ctx context.Context, sessionID, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error)
 	// RunAccepted runs a call that was already accepted via
 	// BeginAccepted on the fire-and-forget dispatch path. The handle is
@@ -141,20 +143,40 @@ type Coordinator interface {
 	CancelAll()
 	IsSessionBusy(sessionID string) bool
 	IsBusy() bool
+	// ListSettledMessages reads a session's transcript, first settling any
+	// tool calls a dead process left without a reply.
+	ListSettledMessages(ctx context.Context, sessionID string) ([]message.Message, error)
 	QueuedPrompts(sessionID string) int
 	QueuedPromptsList(sessionID string) []string
 	ClearQueue(sessionID string)
-	ListCronTasks(sessionID string) []scheduler.Task
+	AddNote(sessionID, text string)
 	Summarize(context.Context, string) error
 	Model() Model
 	UpdateModels(ctx context.Context) error
+	// SetSessionModel pins a session's model from its next turn on.
+	SetSessionModel(ctx context.Context, sessionID string, model config.SelectedModel) error
+	// SessionModel reports the model a session runs on.
+	SessionModel(ctx context.Context, sessionID string) (Model, error)
 	GenerateTitle(ctx context.Context, sessionID, prompt string)
+	// SetHostContext records what the host application has in view;
+	// each run from then on tells the model about it.
+	SetHostContext(hc proto.HostContext)
+	HostContext() proto.HostContext
+
+	// SetInteractive flips the coordinator between the interactive and
+	// non-interactive tool palettes in place (#420). A re-init after a new
+	// client attach calls it instead of rebuilding the coordinator, so the
+	// dispatch registry, the injection targets, the cron scheduler and the
+	// sweep survive. Same-mode calls are a no-op; the last attach decides.
+	SetInteractive(ctx context.Context, interactive bool) error
+	// ListCronTasks returns the scheduled tasks belonging to sessionID.
+	ListCronTasks(sessionID string) []scheduler.Task
 	// DeliverAgentMessage delivers a message to the dispatched agent
-	// running on the message's session as its next input (#312) — the
-	// transport-agnostic injection seam shared by the message_agent tool,
-	// the editor's @handle routing (#313), and #71's A2A follow-up
-	// messages. Addressing a finished session returns a refusal; so does
-	// a message whose FromSessionID does not own the dispatch (#399).
+	// running on the message's session as its next input (#312), the
+	// transport-agnostic injection seam shared by the message_agent tool
+	// and #71's A2A follow-up messages. Addressing a finished session
+	// returns a refusal; so does a message whose FromSessionID does not
+	// own the dispatch (#399).
 	DeliverAgentMessage(ctx context.Context, msg AgentMessage) error
 	// DispatchLive returns the snapshots of every non-terminal dispatch
 	// created from sessionID (#313/#399): a session with one still
@@ -163,166 +185,129 @@ type Coordinator interface {
 	DispatchLive(sessionID string) []dispatch.TodoSnapshot
 }
 
-// liveDispatch is the coordinator's record of one running dispatch
-// (#371): the cancel for the dispatch's root context, the task session
-// and agent behind the run, the wander-kill state, and a done channel
-// closed when the run's teardown drops the record. #372 (cancel at
-// shutdown) and #373 (user-initiated cancel) build on it.
-type liveDispatch struct {
-	cancel    context.CancelFunc
-	sessionID string
-	agent     SessionAgent
-	kill      *dispatchKill
-	done      chan struct{}
-}
-
 type coordinator struct {
-	cfg         *config.ConfigStore
-	sessions    session.Service
-	messages    message.Service
-	permissions permission.Service
-	questions   question.Service
-	history     history.Service
-	filetracker filetracker.Service
-	lspManager  *lsp.Manager
-	notify      pubsub.Publisher[notify.Notification]
-	runComplete pubsub.Publisher[notify.RunComplete]
-	interactive bool
+	cfg          *config.ConfigStore
+	sessions     session.Service
+	messages     message.Service
+	permissions  permission.Service
+	questions    question.Service
+	history      history.Service
+	filetracker  filetracker.Service
+	lspManager   *lsp.Manager
+	notify       pubsub.Publisher[notify.Notification]
+	runComplete  pubsub.Publisher[notify.RunComplete]
+	toolProgress pubsub.Publisher[tools.ToolProgress]
+	interactive  bool
+	shellOwner   any
+	roots        *session.Roots
 
-	// agentMu guards mainAgent, mainAgentName and interactive:
-	// SetMainAgent and SetInteractive run on HTTP handler goroutines
-	// while runs, cancels, and probes read them from their own
-	// goroutines.
+	// agentMu guards mainAgent and mainAgentName: SetMainAgent runs on
+	// HTTP handler goroutines while runs, cancels, and probes read the
+	// current agent from their own goroutines.
 	agentMu       sync.RWMutex
 	mainAgent     SessionAgent
 	mainAgentName string
 	agents        map[string]SessionAgent
+	hookRunner    *hooks.Runner
 
-	// buildsMu guards builds: the readiness latch of every agent build
-	// whose background work has not finished (#515). That work renders
-	// the system prompt, which runs git in the working directory, and
-	// nothing else joins it: every run rebuilds the tool palette, and the
-	// task sub-agent built there is only waited on if it ever runs.
-	// Teardown waits on these latches instead (waitAgentBuilds). Lazily
-	// created because tests construct the coordinator struct directly.
+	// awsRefresh shares one AWS SSO login among requests that need it.
+	awsRefresh singleflight.Group
+	// modelsGen counts rebuilds; shared builds refresh when it moves.
+	modelsGen atomic.Uint64
+	// builds shares provider clients across every agent and session.
 	buildsMu sync.Mutex
-	builds   map[*readiness]struct{}
-	// promptBuildHook runs on an agent build's system-prompt goroutine
-	// just before the render; a test-only seam, nil in production.
-	promptBuildHook func()
+	builds   map[buildKey]*sharedBuild
 
-	cronStore *scheduler.Store
+	// sessionModels is the selection each session is pinned to.
+	sessionModelsMu sync.Mutex
+	sessionModels   map[string]config.SelectedModel
 
-	// Worktree dispatch (#61): the agent registry is created eagerly (it
-	// is pure in-memory state and never fails), while the git worktree
-	// provider is created lazily on first dispatch because a non-git
-	// working directory must not fail coordinator construction, and the
-	// failure is cached so later dispatches report it instead of
-	// retrying. dispatchAgentBuilder is the dispatched-agent constructor
-	// the DispatchAgent tool uses; nil means the real one, and tests
-	// substitute a fake through it.
-	dispatchMu           sync.Mutex
-	dispatchReg          *dispatch.AgentRegistry
-	dispatchProvider     *dispatch.GitWorktreeProvider
-	dispatchProviderErr  error
-	dispatchAgentBuilder func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error)
-	// spawnDispatch starts a dispatch's background run; nil means the
-	// production `go f()`. Tests install a WaitGroup-backed spawner so
-	// a test can never end while a runDispatch it started is still
-	// running (#422).
-	spawnDispatch func(func())
-	// pendingResults holds each parent session's dispatch results whose
-	// delivery turn has not succeeded yet (#388): a result arrives while
-	// the parent is busy, so it waits here — outside the prompt queue
-	// the user's Esc clears — and flushPendingResults delivers it on the
-	// next idle. Guarded by dispatchMu; lazily created because tests
-	// construct the coordinator struct directly.
-	pendingResults map[string][]dispatch.DispatchResult
-	// dispatchCollector reduces dispatched-session state into
-	// per-dispatch snapshots for the configured sinks (#65); created
-	// with the provider and run on the coordinator's lifetime context.
-	dispatchCollector *dispatch.TodoCollector
-	// liveDispatches maps each running dispatch's ID to its live record
-	// (#371): the per-dispatch root cancel, the task session and agent
-	// behind the run, the wander-kill, and a done channel closed at
-	// teardown. Guarded by dispatchMu; #372 (cancel at shutdown) and
-	// #373 (user-initiated cancel) build on it.
-	liveDispatches map[string]*liveDispatch
-	// shuttingDown is set when CancelAll begins (#372): while it is set,
-	// a finishing dispatch still records its terminal result and status
-	// in the registry, but neither deliverDispatchResult nor the
-	// run-end flush starts a parent turn.
-	shuttingDown atomic.Bool
-	// dispatchShutdownWait bounds the shared wait CancelAll gives the
-	// live dispatches' graceful agent.Cancel to finish each run (#372);
-	// dispatchShutdownRootWait is the extra shared bound the root-cancel
-	// fallback gets. Zero keeps the defaults, 5s and 1s, matching
-	// sessionAgent.CancelAll's own bound; tests shorten them.
-	dispatchShutdownWait     time.Duration
-	dispatchShutdownRootWait time.Duration
-	// dispatchSlots counts the dispatch slots currently held (#390):
-	// setups in flight plus live dispatches, capped by the resolved
-	// dispatch.max_concurrent. Guarded by dispatchMu.
-	dispatchSlots int
-	// dispatchCtx is the NewCoordinator context the collector's
-	// subscriptions run on; nil-safe (tests construct the coordinator
-	// struct directly) — dispatchWorkspaceProvider falls back to
-	// context.Background.
-	dispatchCtx   context.Context
-	dispatchSinks []dispatch.TodoSink
-	// dispatchHost is the A2A protocol boundary every dispatch runs
-	// behind (#70, #71); nil until the app wires a2a.ServerFactory, and
-	// nil means dispatches are refused at the tool — nothing runs
-	// unserved (#347).
-	dispatchHost DispatchHost
-	// dispatchQuestions is the one-slot semaphore dispatched agents'
-	// questions take turns on (#352): the question service holds one
-	// pending question at a time. Made on first use under dispatchMu.
-	dispatchQuestions chan struct{}
-	// dispatchPersistWindow bounds how long a finished run waits for the
-	// parent turn to persist its dispatch_agent tool result (#410).
-	// NewCoordinator sets dispatchResultPersistWindow; a coordinator
-	// built as a struct literal (tests) leaves it zero and makes a single
-	// attempt, so a test that never writes the parent result does not sit
-	// out the window.
-	dispatchPersistWindow time.Duration
-
-	// dispatchRecords is the durable a2a_dispatches store (#355); nil
-	// until the app wires it, and nil means dispatches leave no restart
-	// record — every record write and the startup reconcile delivery
-	// are nil-safe no-ops.
-	dispatchRecords dispatch.DispatchRecords
-
-	// semanticStore and semanticClient back the semantic_search and
-	// semantic_index tools. Both are nil unless an embedding provider is
-	// configured and the store initialised, in which case neither tool
-	// is registered.
-	semanticStore   *semantic.Store
-	semanticClient  *semantic.Client
-	semanticSymbols *symbols.Extractor
+	// dispatched tracks detached subagents by parent session and label.
+	dispatched *csync.Map[string, *dispatchedAgent]
+	// dispatchMu makes checking a label and registering it one step.
+	dispatchMu sync.Mutex
+	// names hands each new subagent its first name.
+	names subagentNamer
+	// backgroundAfter is how long a blocking subagent runs before it is
+	// moved to the background. It mirrors the bash tool's threshold and is
+	// a field only so tests can shorten it.
+	backgroundAfter time.Duration
+	// reconciled records parent sessions already checked for subagents a
+	// previous process left unreported. Keys are session IDs.
+	reconciled sync.Map
+	// subSessions counts the runs in flight on each subagent session, so
+	// the busy check sees subagents the main agent is not running itself.
+	subSessionsMu sync.Mutex
+	subSessions   map[string]int
+	// settleMu serializes transcript repairs so two readers cannot both
+	// settle one orphaned call.
+	settleMu sync.Mutex
 
 	// Skills discovery results (session-start snapshot).
-	allSkills    []*skills.Skill // Pre-filter: all discovered after dedup.
-	activeSkills []*skills.Skill // Post-filter: active skills only.
+	// skillsMgr holds the discovered skills and the physical skills roots
+	// pinned when the workspace loaded.
+	skillsMgr    *skills.Manager
 	skillTracker *skills.Tracker
+
+	// prompts holds each main agent's prompt template, and skillKeys the
+	// skill toggle state its system prompt was last built with, so a
+	// toggle rebuilds the prompt on the next turn. Guarded by skillKeysMu.
+	prompts     map[string]*prompt.Prompt
+	skillKeys   map[string]string
+	skillKeysMu sync.Mutex
+
+	// promptTexts is every prompt's text, read once at startup.
+	promptTexts map[string]string
+
+	readyWg errgroup.Group
+
+	hostContext csync.Value[proto.HostContext]
+
+	// titles is shared by every agent built here, sub-agents included, so
+	// CancelAll on the current agent drains all title generation.
+	titles titleTracker
+
+	// bgRefreshMu guards bgRefreshClosed and bgRefreshInFlight, and makes
+	// checking them and registering with bgRefreshes one step, so shutdown
+	// cannot miss a renewal that starts just as it begins.
+	bgRefreshMu       sync.Mutex
+	bgRefreshClosed   bool
+	bgRefreshCtx      context.Context // cancelled when shutdown begins
+	bgRefreshCancel   context.CancelFunc
+	bgRefreshInFlight map[string]bool // provider ID -> ahead-of-time renewal running
+	bgRefreshes       sync.WaitGroup
+	// refreshAhead performs an ahead-of-time renewal. Nil means the
+	// config store's RefreshOAuthToken; tests substitute their own.
+	refreshAhead func(ctx context.Context, providerID string) error
+
+	forkState
 }
 
 // CoordinatorOptions holds the dependencies for NewCoordinator. Using a
 // struct keeps the constructor self-documenting and avoids a long
 // positional parameter list.
 type CoordinatorOptions struct {
-	Config      *config.ConfigStore
-	Sessions    session.Service
-	Messages    message.Service
-	Permissions permission.Service
-	Questions   question.Service
-	History     history.Service
-	FileTracker filetracker.Service
-	LSPManager  *lsp.Manager
-	Notify      pubsub.Publisher[notify.Notification]
-	RunComplete pubsub.Publisher[notify.RunComplete]
-	Skills      *skills.Manager
-	Interactive bool
+	Config       *config.ConfigStore
+	Sessions     session.Service
+	Messages     message.Service
+	Permissions  permission.Service
+	Questions    question.Service
+	History      history.Service
+	FileTracker  filetracker.Service
+	LSPManager   *lsp.Manager
+	Notify       pubsub.Publisher[notify.Notification]
+	RunComplete  pubsub.Publisher[notify.RunComplete]
+	ToolProgress pubsub.Publisher[tools.ToolProgress]
+	Skills       *skills.Manager
+	HookRunner   *hooks.Runner
+	Interactive  bool
+	// ShellOwner tags the background shells the bash tool starts, so the
+	// owner can stop its own shells without touching anyone else's.
+	ShellOwner any
+	// SessionRoots resolves subagent sessions to their top-level session,
+	// so a subagent's background jobs belong to the session it serves.
+	// Nil gives the coordinator its own.
+	SessionRoots *session.Roots
 
 	// SemanticStore/SemanticClient enable the semantic_search and
 	// semantic_index tools. Both must be non-nil for the tools to be
@@ -333,15 +318,14 @@ type CoordinatorOptions struct {
 
 	// DispatchSinks receive the per-dispatch todo snapshots the
 	// collector reduces (#65). The app passes the broker sink that
-	// feeds the agent block; #174's A2A TaskStatusUpdateEvent bridge
-	// will attach as a second sink over the same reduction. Empty in
-	// callers that do not observe progress.
+	// feeds the agent block. Empty in callers that do not observe
+	// progress.
 	DispatchSinks []dispatch.TodoSink
 
 	// DispatchHost is the A2A protocol boundary every dispatch runs
 	// behind (#70, #71): the app passes a2a.ServerFactory. Nil (tests
 	// that opt out, or any caller without the factory wired) means
-	// dispatches are refused at the tool — there is no unserved run
+	// dispatches are refused at the tool, there is no unserved run
 	// (#347).
 	DispatchHost DispatchHost
 
@@ -357,19 +341,15 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 	// backend.CreateWorkspace) and passed in via the manager. If no
 	// manager was provided (legacy callers), fall back to an in-line
 	// discovery so the coordinator still works.
-	var allSkills, activeSkills []*skills.Skill
-	if opts.Skills != nil {
-		allSkills = opts.Skills.AllSkills()
-		activeSkills = opts.Skills.ActiveSkills()
-	} else {
-		allSkills, activeSkills = discoverSkills(opts.Config)
+	skillsMgr := opts.Skills
+	if skillsMgr == nil {
+		skillsMgr = discoverSkills(opts.Config)
 	}
-	skillTracker := skills.NewTracker(activeSkills)
-
 	cronStore := scheduler.NewStore(filepath.Join(opts.Config.Config().Options.DataDirectory, "scheduled_tasks.json"))
 	if err := cronStore.Load(); err != nil {
-		slog.Error("Failed to load scheduled tasks", "error", err)
+		slog.Warn("Failed to load scheduled tasks", "error", err)
 	}
+	skillTracker := skills.NewTracker(skillsMgr.ActiveSkills())
 
 	c := &coordinator{
 		cfg:             opts.Config,
@@ -382,22 +362,32 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 		lspManager:      opts.LSPManager,
 		notify:          opts.Notify,
 		runComplete:     opts.RunComplete,
+		toolProgress:    opts.ToolProgress,
 		agents:          make(map[string]SessionAgent),
-		cronStore:       cronStore,
-		allSkills:       allSkills,
-		activeSkills:    activeSkills,
+		skillsMgr:       skillsMgr,
 		skillTracker:    skillTracker,
 		interactive:     opts.Interactive,
-		semanticStore:   opts.SemanticStore,
-		semanticClient:  opts.SemanticClient,
-		semanticSymbols: symbols.NewExtractor(),
-		dispatchReg:     dispatch.NewAgentRegistry(),
-		dispatchCtx:     ctx,
-		dispatchSinks:   opts.DispatchSinks,
-		dispatchHost:    opts.DispatchHost,
-		dispatchRecords: opts.DispatchRecords,
-
-		dispatchPersistWindow: dispatchResultPersistWindow,
+		hookRunner:      opts.HookRunner,
+		shellOwner:      opts.ShellOwner,
+		roots:           cmp.Or(opts.SessionRoots, new(session.Roots)),
+		dispatched:      csync.NewMap[string, *dispatchedAgent](),
+		backgroundAfter: subAgentBackgroundAfter,
+		forkState: forkState{
+			cronStore:             cronStore,
+			dispatchReg:           dispatch.NewAgentRegistry(),
+			dispatchCtx:           ctx,
+			dispatchSinks:         opts.DispatchSinks,
+			dispatchHost:          opts.DispatchHost,
+			dispatchRecords:       opts.DispatchRecords,
+			pendingResults:        make(map[string][]dispatch.DispatchResult),
+			liveDispatches:        make(map[string]*liveDispatch),
+			dispatchSlots:         opts.Config.Config().Options.GetDispatchMaxConcurrent(),
+			dispatchQuestions:     make(chan struct{}, 1),
+			dispatchPersistWindow: dispatchResultPersistWindow,
+			semanticStore:         opts.SemanticStore,
+			semanticClient:        opts.SemanticClient,
+			semanticSymbols:       symbols.NewExtractor(),
+		},
 	}
 
 	agentCfg, ok := opts.Config.Config().Agents[config.AgentCoder]
@@ -405,40 +395,77 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 		return nil, errCoderAgentNotConfigured
 	}
 
+	promptTexts, err := loadPromptTexts(c.cfg)
+	if err != nil {
+		return nil, err
+	}
+	c.promptTexts = promptTexts
+
 	// A2UI is on unless the user disables it; see prompt.WithA2UI for the
 	// host-capability trade-off. The cron tools are registered
-	// unconditionally in buildAgent, so the matching prompt guidance is
+	// unconditionally in buildTools, so the matching prompt guidance is
 	// always on for the coder agent. These coder-only sections ride the
-	// coder agent's build (#432): the definition's prompt — builtin or
-	// file — renders with them, and a file-based template that does not
+	// coder agent's build (#432): the definition's prompt, builtin or
+	// file, renders with them, and a file-based template that does not
 	// reference the fields is unaffected.
 	coderOpts := []prompt.Option{prompt.WithScheduling()}
 	if !c.cfg.Config().Options.DisableA2UI {
 		coderOpts = append(coderOpts, prompt.WithA2UI())
 	}
 
-	agent, err := c.buildAgent(ctx, agentCfg, false, coderOpts...)
+	coderPrompt, err := c.agentPrompt(agentCfg, append(
+		coderOpts,
+		append(c.skillOverrideOptions(), prompt.WithToolNames(c.effectiveToolNames(agentCfg, false)))...,
+	)...)
+	if err != nil {
+		return nil, err
+	}
+
+	agent, err := c.buildAgentWithModels(ctx, &c.readyWg, coderPrompt, agentCfg, false, c.definitionModels(agentCfg, false))
 	if err != nil {
 		return nil, err
 	}
 	c.agents[config.AgentCoder] = agent
 
 	planCfg, ok := c.cfg.Config().Agents[config.AgentPlan]
-	if ok && !planCfg.Disabled {
-		planAgent, err := c.buildAgent(ctx, planCfg, false)
-		if err != nil {
-			return nil, err
-		}
-		c.agents[config.AgentPlan] = planAgent
+	if !ok {
+		return nil, errPlanAgentNotConfigured
+	}
+	if planCfg.Disabled {
+		c.mainAgent = agent
+		c.mainAgentName = config.AgentCoder
+		return c, nil
+	}
+
+	planSystemPrompt, err := c.agentPrompt(planCfg, append(
+		c.skillOverrideOptions(),
+		prompt.WithToolNames(c.effectiveToolNames(planCfg, false)),
+	)...)
+	if err != nil {
+		return nil, err
+	}
+
+	planAgent, err := c.buildAgentWithModels(ctx, &c.readyWg, planSystemPrompt, planCfg, false, c.definitionModels(planCfg, false))
+	if err != nil {
+		return nil, err
+	}
+	c.agents[config.AgentPlan] = planAgent
+
+	c.prompts = map[string]*prompt.Prompt{
+		config.AgentCoder: coderPrompt,
+		config.AgentPlan:  planSystemPrompt,
+	}
+	key := c.skillToggleKey(ctx)
+	c.skillKeys = map[string]string{
+		config.AgentCoder: key,
+		config.AgentPlan:  key,
 	}
 
 	// #392: every agent definition is published on the per-process A2A
 	// host as one stable card, whether or not its entry point routes
-	// its turns through the runtime yet — the definitions are the
-	// host's card listing, and the per-definition routes are live
-	// protocol surfaces that reject runs until an entry point serves a
-	// turn on them. Publishing is best-effort: a host that cannot
-	// listen fails the runs that need it, not the whole coordinator.
+	// its turns through the runtime yet. Publishing is best-effort: a
+	// host that cannot listen fails the runs that need it, not the whole
+	// coordinator.
 	if catalog, ok := opts.DispatchHost.(AgentCatalog); ok {
 		for id, ag := range opts.Config.Config().Agents {
 			if ag.Disabled {
@@ -501,77 +528,20 @@ func (c *coordinator) SetMainAgent(agentName string) error {
 	return nil
 }
 
-// isInteractive reports the current tool-palette mode. Reads take the
-// lock because SetInteractive flips the flag from attach goroutines.
-func (c *coordinator) isInteractive() bool {
-	c.agentMu.RLock()
-	defer c.agentMu.RUnlock()
-	return c.interactive
-}
-
-// SetInteractive implements Coordinator.
-func (c *coordinator) SetInteractive(ctx context.Context, interactive bool) error {
-	c.agentMu.Lock()
-	if c.interactive == interactive {
-		c.agentMu.Unlock()
-		return nil
-	}
-	c.interactive = interactive
-	c.agentMu.Unlock()
-
-	// The flag flips before the rebuild so a run interleaving mid-flight
-	// picks up the new palette on its own updateAgentModels pass, and so
-	// a partially-failed rebuild self-heals on the next run. Rebuild
-	// without agentMu held (run and UpdateModels call it the same way),
-	// and cover both main agents so a SetMainAgent'd plan agent is
-	// rebuilt too. The dispatch registry, the injection targets, the
-	// cron scheduler and the sweep are deliberately untouched: they
-	// belong to the coordinator, not to either palette (#420).
-	for _, name := range []string{config.AgentCoder, config.AgentPlan} {
-		c.agentMu.RLock()
-		agent, ok := c.agents[name]
-		c.agentMu.RUnlock()
-		if !ok || agent == nil {
-			continue
-		}
-		if err := c.updateAgentModels(ctx, agent, name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// fireScheduledTask runs a due scheduled task's prompt against its
-// session. The prompt is injected as a normal user turn so it respects
-// the session's busy queue: it fires between turns, never mid-response,
-// matching Claude Code's scheduler semantics.
-func (c *coordinator) fireScheduledTask(ctx context.Context, task scheduler.Task) error {
-	if _, err := c.sessions.Get(ctx, task.SessionID); err != nil {
-		// The session is gone (deleted or never persisted), so nothing
-		// this task fires can ever land. Drop the whole session's tasks,
-		// durable ones included: leaving them behind means the scheduler
-		// retries a dead session on every fire, forever.
-		c.cronStore.DropSession(task.SessionID)
-		return fmt.Errorf("session %s for scheduled task %s no longer exists", task.SessionID, task.ID)
-	}
-
-	prompt := task.Prompt
-	go func() {
-		if _, err := c.run(ctx, nil, task.SessionID, prompt); err != nil {
-			slog.Error("Scheduled task run failed", "id", task.ID, "session_id", task.SessionID, "error", err)
-		}
-	}()
-	return nil
+// MainAgent implements Coordinator.
+func (c *coordinator) MainAgent() string {
+	_, name := c.activeAgent()
+	return name
 }
 
 // Run implements Coordinator.
 func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
-	return c.run(ctx, nil, sessionID, prompt, attachments...)
+	return c.run(ctx, nil, nil, sessionID, prompt, attachments...)
 }
 
 // RunAccepted implements Coordinator.
 func (c *coordinator) RunAccepted(ctx context.Context, accept *AcceptedRun, sessionID string, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
-	return c.run(ctx, accept, sessionID, prompt, attachments...)
+	return c.run(ctx, accept, nil, sessionID, prompt, attachments...)
 }
 
 // run is the shared implementation behind Run and RunAccepted. When
@@ -579,7 +549,17 @@ func (c *coordinator) RunAccepted(ctx context.Context, accept *AcceptedRun, sess
 // Accepted so sessionAgent.Run can consume the accept reservation under
 // dispatchMu; when nil (the in-process/local path) no accept tracking
 // applies.
-func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, sessionID string, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
+// runReport delivers a subagent or job report: it folds into a turn in progress, or
+// starts one.
+func (c *coordinator) runReport(ctx context.Context, sessionID string, report message.SubAgentReport) (*fantasy.AgentResult, error) {
+	return c.run(ctx, nil, &report, sessionID, report.PromptText())
+}
+
+func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, report *message.SubAgentReport, sessionID string, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
+	if err := c.readyWg.Wait(); err != nil {
+		return nil, err
+	}
+
 	// MCP servers connect asynchronously (see mcp.Initialize).
 	//
 	// Interactive runs never wait for that to finish: the tool list below
@@ -596,7 +576,7 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, sessionID st
 	// mid-handshake cannot stall a headless run for minutes. Past the
 	// budget the turn proceeds without the stragglers; their tools simply
 	// stay absent from this run.
-	if !c.isInteractive() {
+	if !c.interactive {
 		if err := mcp.WaitForInitBudget(ctx, mcp.InitWaitBudget); err != nil {
 			return nil, fmt.Errorf("failed to wait for MCP initialization: %w", err)
 		}
@@ -606,21 +586,17 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, sessionID st
 	// its model settings, and the model refresh below must all target the
 	// same agent even if SetMainAgent swaps the main agent mid-flight.
 	agent, agentName := c.activeAgent()
-
-	// Wait for this agent's own build-time setup (system prompt, initial
-	// tool list) rather than for coordinator-wide state: a latch belonging
-	// to the agent cannot be rearmed by a later build while this run is
-	// parked on it. Waiting on the snapshot keeps the wait and the run on
-	// the same agent. See readiness and joestump-agent/crush#298.
-	if err := agent.WaitReady(); err != nil {
-		return nil, err
-	}
-
 	if err := c.updateAgentModels(ctx, agent, agentName); err != nil {
 		return nil, fmt.Errorf("failed to update models: %w", err)
 	}
+	if err := c.refreshSkillPrompt(ctx, agent, agentName); err != nil {
+		slog.Error("Failed to rebuild system prompt after skill toggle", "error", err)
+	}
 
-	model := agent.Model()
+	model, err := c.modelForSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
 	maxTokens := model.CatwalkCfg.DefaultMaxTokens
 	if model.ModelCfg.MaxTokens != 0 {
 		maxTokens = model.ModelCfg.MaxTokens
@@ -632,6 +608,9 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, sessionID st
 	}
 
 	mergedOptions, temp, topP, topK, freqPenalty, presPenalty := mergeCallOptions(model, providerCfg)
+
+	// Inject session_id for OpenRouter sticky routing (no-op for other providers).
+	injectOpenrouterSessionID(mergedOptions, sessionID)
 
 	if err := c.refreshTokenIfExpired(ctx, providerCfg); err != nil {
 		// NOTE(@andreynering): We don't return here because the event handling to ask the user to reauthenticate
@@ -656,6 +635,10 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, sessionID st
 		latest = rc
 		hasLatest = true
 	}
+	// Before the first turn on a session, tell it about any subagent a
+	// previous process left without a report.
+	c.reconcileDispatches(ctx, agent, sessionID)
+
 	// Propagate the caller-supplied RunID (set via agent.WithRunID
 	// at the HTTP boundary in backend.SendMessage) onto the
 	// SessionAgentCall so the terminal RunComplete event echoes it
@@ -663,22 +646,29 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, sessionID st
 	// the coalesce closure publishes the final outcome under that
 	// same correlator.
 	runID := RunIDFromContext(ctx)
-	systemDelivery := SystemDeliveryFromContext(ctx)
-	// A delivery turn's queue verdict (#355): set only on the dispatch
-	// delivery path, it stamps the durable records once a queued
-	// delivery reaches the parent. Nil everywhere else.
-	onConsumed := deliveryConsumedFromContext(ctx)
 	channel := ChannelFromContext(ctx)
 	c.syncSessionChannel(ctx, sessionID, channel)
 	run := func() (*fantasy.AgentResult, error) {
+		// The content-width hint rides the context locally but cannot cross
+		// the HTTP boundary as a context value, so it is lifted onto the
+		// call here.
+		contentWidth := tools.GetContentWidthFromContext(ctx)
+		// A dispatch-result delivery turn (#388) is marked from its
+		// context, and the queue's verdict on it reaches the hook the
+		// delivery registered (#355).
+		systemDelivery := SystemDeliveryFromContext(ctx)
+		onConsumed := deliveryConsumedFromContext(ctx)
 		return agent.Run(ctx, SessionAgentCall{
 			SessionID:         sessionID,
 			RunID:             runID,
-			HiddenUserMessage: message.HiddenUserMessage(ctx),
-			Channel:           ChannelFromContext(ctx),
-			ContentWidth:      ContentWidthFromContext(ctx),
+			Channel:           channel,
+			ContentWidth:      contentWidth,
 			Prompt:            prompt,
+			HostContext:       c.hostContext.Get(),
+			Report:            report,
+			HiddenUserMessage: message.HiddenUserMessage(ctx),
 			Attachments:       attachments,
+			Model:             model,
 			MaxOutputTokens:   maxTokens,
 			ProviderOptions:   mergedOptions,
 			Temperature:       temp,
@@ -686,27 +676,18 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, sessionID st
 			TopK:              callTopK(providerCfg, topK),
 			FrequencyPenalty:  freqPenalty,
 			PresencePenalty:   presPenalty,
-			systemDelivery:    systemDelivery,
 			OnComplete:        onComplete,
 			OnConsumed:        onConsumed,
+			systemDelivery:    systemDelivery,
 			Accepted:          accept,
 			OnAuthRefresh:     c.makeAuthRefreshCallback(providerCfg),
 		})
 	}
 	beforeLoaded := c.skillTracker.LoadedNames()
 	result, originalErr := run()
-	logTurnSkillUsage(sessionID, prompt, c.activeSkills, c.skillTracker, beforeLoaded)
+	logTurnSkillUsage(sessionID, prompt, c.skillsMgr.ActiveSkills(), c.skillTracker, beforeLoaded)
 
-	// Notify only if still unauthorized after retry — a successful
-	// retry means the user doesn't need to re-authenticate. AWS SSO is
-	// handled transparently inside OnAuthRefresh, so it needs no post-run
-	// notification here.
-	if originalErr != nil && isUnauthorized(originalErr) && c.notify != nil && model.ModelCfg.Provider == hyper.Name {
-		c.notify.Publish(pubsub.CreatedEvent, notify.Notification{
-			Type:       notify.TypeReAuthenticate,
-			ProviderID: model.ModelCfg.Provider,
-		})
-	}
+	c.askToSignInAgain(originalErr, model)
 
 	if hasLatest && c.runComplete != nil {
 		c.runComplete.PublishMustDeliver(ctx, pubsub.UpdatedEvent, latest)
@@ -716,17 +697,6 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, sessionID st
 		// error it is about to receive.
 		MarkRunCompletePublished(ctx)
 	}
-	// A run on this session just ended (#388): dispatch results that
-	// pended while it was busy can deliver now. Inline, not on a
-	// goroutine: the flush reads the parent session from the store, and
-	// that read must finish before run returns. Callers that wait for
-	// the run and then close the database (Workspace.Shutdown's runWG,
-	// a test's cleanup) would otherwise close it with the connection
-	// still checked out, which database/sql leaves open until the read
-	// returns it, and Windows will not delete an open SQLite file. The
-	// delivery turn itself stays detached (startDispatchRun), so this
-	// never waits on a model call.
-	c.flushPendingResults(sessionID)
 	return result, originalErr
 }
 
@@ -765,18 +735,19 @@ func (c *coordinator) syncSessionChannel(ctx context.Context, sessionID, channel
 // It prefers the user-selected effort when valid, otherwise the model default when
 // valid, and finally falls back to the first configured reasoning level.
 func effectiveReasoningEffort(model Model) string {
-	if !model.CatwalkCfg.CanReason {
+	if !model.CatwalkCfg.CanReason() {
 		return ""
 	}
 
-	if effort := model.ModelCfg.ReasoningEffort; effort != "" && slices.Contains(model.CatwalkCfg.ReasoningLevels, effort) {
+	levels := model.CatwalkCfg.ReasoningEffortLevels()
+	if effort := model.ModelCfg.ReasoningEffort; effort != "" && slices.Contains(levels, effort) {
 		return effort
 	}
-	if effort := model.CatwalkCfg.DefaultReasoningEffort; effort != "" && slices.Contains(model.CatwalkCfg.ReasoningLevels, effort) {
+	if effort := model.CatwalkCfg.Reasoning.DefaultEffortLevel; effort != "" && slices.Contains(levels, effort) {
 		return effort
 	}
-	if len(model.CatwalkCfg.ReasoningLevels) > 0 {
-		return model.CatwalkCfg.ReasoningLevels[0]
+	if len(levels) > 0 {
+		return levels[0]
 	}
 	return ""
 }
@@ -830,17 +801,18 @@ func getProviderOptions(model Model, providerCfg config.ProviderConfig) fantasy.
 	}
 
 	reasoningEffort := effectiveReasoningEffort(model)
-	shouldSetEffort := model.CatwalkCfg.CanReason &&
+	levels := model.CatwalkCfg.ReasoningEffortLevels()
+	shouldSetEffort := model.CatwalkCfg.CanReason() &&
 		reasoningEffort != "" &&
-		slices.Contains(model.CatwalkCfg.ReasoningLevels, reasoningEffort)
+		slices.Contains(levels, reasoningEffort)
 
-	switch providerCfg.Type {
-	case openai.Name, azure.Name:
+	switch servingProvider(providerCfg, model.CatwalkCfg) {
+	case openai.Name:
 		_, hasReasoningEffort := mergedOptions["reasoning_effort"]
 		if !hasReasoningEffort && shouldSetEffort {
 			mergedOptions["reasoning_effort"] = reasoningEffort
 		}
-		if openai.IsResponsesModel(model.CatwalkCfg.ID) {
+		if model.CatwalkCfg.EffectiveType(providerCfg.Type) == catwalk.TypeResponses {
 			if openai.IsResponsesReasoningModel(model.CatwalkCfg.ID) {
 				mergedOptions["reasoning_summary"] = "auto"
 				mergedOptions["include"] = []openai.IncludeType{openai.IncludeReasoningEncryptedContent}
@@ -856,6 +828,30 @@ func getProviderOptions(model Model, providerCfg config.ProviderConfig) fantasy.
 			}
 		}
 
+	case azure.Name:
+		// The Azure SDK picks the responses API per model with its own
+		// heuristic, so options parsing follows the same heuristic to stay
+		// in sync with the requests it sends.
+		_, hasReasoningEffort := mergedOptions["reasoning_effort"]
+		if !hasReasoningEffort && shouldSetEffort {
+			mergedOptions["reasoning_effort"] = reasoningEffort
+		}
+		if openai.IsResponsesModel(model.CatwalkCfg.ID) {
+			if openai.IsResponsesReasoningModel(model.CatwalkCfg.ID) {
+				mergedOptions["reasoning_summary"] = "auto"
+				mergedOptions["include"] = []openai.IncludeType{openai.IncludeReasoningEncryptedContent}
+			}
+			parsed, err := openai.ParseResponsesOptions(mergedOptions)
+			if err == nil {
+				options[azure.Name] = parsed
+			}
+		} else {
+			parsed, err := openai.ParseOptions(mergedOptions)
+			if err == nil {
+				options[azure.Name] = parsed
+			}
+		}
+
 	case anthropic.Name, bedrock.Name:
 		var (
 			_, hasEffort = mergedOptions["effort"]
@@ -868,7 +864,7 @@ func getProviderOptions(model Model, providerCfg config.ProviderConfig) fantasy.
 			switch {
 			case !hasEffort && shouldSetEffort:
 				extraBody["reasoning_effort"] = reasoningEffort
-			case !hasThink && model.CatwalkCfg.CanReason:
+			case !hasThink && model.CatwalkCfg.CanReason():
 				if model.ModelCfg.Think {
 					extraBody["thinking"] = map[string]any{"type": "enabled"}
 				} else {
@@ -965,7 +961,7 @@ func getProviderOptions(model Model, providerCfg config.ProviderConfig) fantasy.
 		case hyper.Name:
 			extraBody["thinking"] = model.ModelCfg.Think
 		case string(catwalk.InferenceProviderIoNet):
-			if _, ok := extraBody["reasoning"]; !ok && model.CatwalkCfg.CanReason {
+			if _, ok := extraBody["reasoning"]; !ok && model.CatwalkCfg.CanReason() {
 				if model.ModelCfg.Think {
 					extraBody["reasoning"] = map[string]string{"effort": "medium"}
 				} else {
@@ -1000,7 +996,7 @@ func getProviderOptions(model Model, providerCfg config.ProviderConfig) fantasy.
 			// "reasoning_split" must be true so thinking content is returned
 			// in the "reasoning_content" field instead of inline in "content".
 			if strings.HasPrefix(strings.ToLower(model.CatwalkCfg.ID), "minimax") {
-				if model.CatwalkCfg.CanReason && (model.ModelCfg.Think || reasoningEffort != "") {
+				if model.CatwalkCfg.CanReason() && (model.ModelCfg.Think || reasoningEffort != "") {
 					extraBody["thinking"] = map[string]any{"type": "adaptive"}
 					extraBody["reasoning_split"] = true
 				} else {
@@ -1009,7 +1005,7 @@ func getProviderOptions(model Model, providerCfg config.ProviderConfig) fantasy.
 			}
 
 		case string(catwalk.InferenceProviderAlibabaSingapore), string(catwalk.InferenceProviderAlibabaUS):
-			if model.CatwalkCfg.CanReason && !shouldSetEffort {
+			if model.CatwalkCfg.CanReason() && !shouldSetEffort {
 				extraBody["enable_thinking"] = model.ModelCfg.Think
 			}
 		}
@@ -1076,6 +1072,19 @@ func getProviderOptions(model Model, providerCfg config.ProviderConfig) fantasy.
 	return options
 }
 
+// injectOpenrouterSessionID adds session_id to OpenRouter ProviderOptions
+// ExtraBody for sticky routing and upstream session grouping.
+func injectOpenrouterSessionID(opts fantasy.ProviderOptions, sessionID string) {
+	if o, ok := opts[openrouter.Name].(*openrouter.ProviderOptions); ok {
+		if o.ExtraBody == nil {
+			o.ExtraBody = make(map[string]any)
+		}
+		if _, exists := o.ExtraBody["session_id"]; !exists {
+			o.ExtraBody["session_id"] = session.HashID(sessionID)
+		}
+	}
+}
+
 func mergeCallOptions(model Model, cfg config.ProviderConfig) (fantasy.ProviderOptions, *float64, *float64, *int64, *float64, *float64) {
 	modelOptions := getProviderOptions(model, cfg)
 	temp := cmp.Or(model.ModelCfg.Temperature, model.CatwalkCfg.Options.Temperature)
@@ -1086,55 +1095,111 @@ func mergeCallOptions(model Model, cfg config.ProviderConfig) (fantasy.ProviderO
 	return modelOptions, temp, topP, topK, freqPenalty, presPenalty
 }
 
-// buildAgent builds one agent from its resolved definition (#432): the
-// model comes from the definition (slot ref or explicit pin) over the
-// configured slots, the prompt renders from the definition's prompt
-// reference with the definition's context paths and skills, and the
-// tools build from the definition's allow list. extraOpts carry
-// caller-owned prompt sections — the coder-only scheduling guidance and
-// A2UI; a file-based template that does not reference those fields is
-// unaffected by them.
-func (c *coordinator) buildAgent(ctx context.Context, agent config.Agent, isSubAgent bool, extraOpts ...prompt.Option) (SessionAgent, error) {
-	large, small, err := c.buildAgentModels(ctx, isSubAgent)
-	if err != nil {
-		return nil, err
+// skillOverrideOptions returns the prompt options carrying the
+// repository-scoped skill toggle overrides. They read the DB at Build
+// time, the same point where the config's disabled list is applied;
+// refreshSkillPrompt rebuilds on the next turn after a toggle.
+func (c *coordinator) skillOverrideOptions() []prompt.Option {
+	disabled := func(ctx context.Context) []string {
+		names, err := c.sessions.SkillsDisabled(ctx)
+		if err != nil {
+			slog.Error("Failed to list disabled skills for prompt", "error", err)
+			return nil
+		}
+		return names
 	}
-
-	large, err = c.agentModel(ctx, agent, large, small, isSubAgent)
-	if err != nil {
-		return nil, err
+	enabled := func(ctx context.Context) []string {
+		names, err := c.sessions.SkillsEnabled(ctx)
+		if err != nil {
+			slog.Error("Failed to list enabled skills for prompt", "error", err)
+			return nil
+		}
+		return names
 	}
-
-	largeProviderCfg, _ := c.cfg.Config().Providers.Get(large.ModelCfg.Provider)
-
-	promptOpts := append([]prompt.Option{
+	return []prompt.Option{
 		prompt.WithWorkingDir(c.cfg.WorkingDir()),
-	}, extraOpts...)
-	promptOpts = append(promptOpts, agentPromptOptions(agent)...)
-	systemPromptTemplate, err := agentPrompt(agent, c.cfg.WorkingDir(), promptOpts...)
+		prompt.WithSkillOverrides(disabled, enabled),
+	}
+}
+
+// skillToggleKey fingerprints everything that decides which skills the
+// system prompt lists: the config's disabled list and the repository
+// overrides.
+func (c *coordinator) skillToggleKey(ctx context.Context) string {
+	var configDisabled []string
+	if opts := c.cfg.Config().Options; opts != nil {
+		configDisabled = opts.DisabledSkills
+	}
+	repoDisabled, _ := c.sessions.SkillsDisabled(ctx)
+	repoEnabled, _ := c.sessions.SkillsEnabled(ctx)
+	return fmt.Sprint(configDisabled, repoDisabled, repoEnabled)
+}
+
+// refreshSkillPrompt rebuilds the agent's system prompt when the skill
+// toggles changed since it was last built, so a toggle applies from the
+// next turn. Otherwise the prompt is left alone, keeping the provider's
+// prompt cache warm.
+func (c *coordinator) refreshSkillPrompt(ctx context.Context, agent SessionAgent, name string) error {
+	p, ok := c.prompts[name]
+	if !ok {
+		return nil
+	}
+	key := c.skillToggleKey(ctx)
+
+	c.skillKeysMu.Lock()
+	defer c.skillKeysMu.Unlock()
+	if c.skillKeys[name] == key {
+		return nil
+	}
+	model := agent.Model().Model
+	systemPrompt, err := p.Build(ctx, model.Provider(), model.Model(), c.cfg)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	agent.SetSystemPrompt(systemPrompt)
+	c.skillKeys[name] = key
+	return nil
+}
+
+func (c *coordinator) buildAgent(ctx context.Context, ready *errgroup.Group, prompt *prompt.Prompt, agent config.Agent, isSubAgent bool) (SessionAgent, error) {
+	return c.buildAgentWithModels(ctx, ready, prompt, agent, isSubAgent, nil)
+}
+
+// buildAgentWithModels builds an agent whose model set can be replaced.
+// modelsFn nil keeps the coordinator's shared set: main models for the
+// coder and plan agents, subagent models for subagents. A dispatch with
+// a model override passes a function serving that override, so every
+// per-turn model read picks it up.
+func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.Group, prompt *prompt.Prompt, agent config.Agent, isSubAgent bool, modelsFn func() ModelSet) (SessionAgent, error) {
+	models := c.mainModels
+	if isSubAgent {
+		models = c.subAgentModels
+	}
+	if modelsFn != nil {
+		models = modelsFn
+	}
+	large := models().Large
+	if large.Model == nil {
+		// Surface why the configured model does not build.
+		_, err := c.slotModel(config.SelectedModelTypeLarge, isSubAgent)
+		return nil, cmp.Or(err, errModelNotFound)
 	}
 
-	result := newSessionAgent(SessionAgentOptions{
-		LargeModel:           large,
-		SmallModel:           small,
-		SystemPromptPrefix:   largeProviderCfg.SystemPromptPrefix,
+	result := NewSessionAgent(SessionAgentOptions{
+		Models:               models,
 		SystemPrompt:         "",
 		IsSubAgent:           isSubAgent,
 		DisableAutoSummarize: c.cfg.Config().Options.DisableAutoSummarize,
-		IsYolo:               c.permissions.SkipRequests(),
 		Sessions:             c.sessions,
 		Messages:             c.messages,
+		Permissions:          c.permissions,
 		Cfg:                  c.cfg,
+		Prompts:              c.promptTexts,
 		Tools:                nil,
 		Notify:               c.notify,
 		RunComplete:          c.runComplete,
-		// The todo enforcement ladder (#315) applies to every agent the
-		// coordinator builds (main, plan, and agent-tool sub-agents
-		// alike) with this agent type's overrides layered over the
-		// global options.
-		TodoEnforcement: agent.ResolvedTodoEnforcement(c.cfg.Config().Options.TodoEnforcement),
+		Hooks:                c.hookRunner,
+		titles:               &c.titles,
 	})
 
 	// The readiness goroutines below perform one-time setup — building the
@@ -1143,30 +1208,19 @@ func (c *coordinator) buildAgent(ctx context.Context, agent config.Agent, isSubA
 	// caller's context being canceled. Several entry points build an agent
 	// from a short-lived HTTP request context: the server's
 	// InitAgent/UpdateAgent handlers, and UpdateModels -> buildTools ->
-	// agentTool -> buildAgent for the sub-agent. The tool-list build reads
+	// agentTool -> buildAgent for the subagent. The tool-list build reads
 	// the MCP registry as it stands; servers still connecting are picked up
 	// by later runs. WithoutCancel drops cancellation while keeping context
 	// values; the work is local and always completes.
+	//
+	// The goroutines join ready, which the caller owns. Only the coordinator
+	// constructor may pass c.readyWg: runs Wait on it, and a WaitGroup must
+	// not gain work while a Wait is in flight. Agents built mid-session, such
+	// as the task subagents rebuilt on every turn, use a group of their own.
 	initCtx := context.WithoutCancel(ctx)
 
-	// The group is local to this build and the latch belongs to the agent it
-	// builds, so a later buildAgent never touches either. Sharing one group
-	// across builds and runs is what crash-looped channel mode: a build's
-	// Add landed while a run's Wait was outstanding, which Go 1.27's
-	// sync.WaitGroup panics on (joestump-agent/crush#298).
-	ready := newReadiness()
-	result.ready = ready
-	// The coordinator tracks the latch until the work below is done, so
-	// teardown can wait for it (#515): the prompt render runs git in the
-	// working directory, and an agent nobody runs is never waited on.
-	c.trackBuild(ready)
-
-	var build errgroup.Group
-	build.Go(func() error {
-		if c.promptBuildHook != nil {
-			c.promptBuildHook()
-		}
-		systemPrompt, err := agentSystemPrompt(initCtx, systemPromptTemplate, agent, c.cfg.WorkingDir(), large.Model.Provider(), large.Model.Model(), c.cfg)
+	ready.Go(func() error {
+		systemPrompt, err := prompt.Build(initCtx, large.Model.Provider(), large.Model.Model(), c.cfg)
 		if err != nil {
 			return err
 		}
@@ -1174,7 +1228,7 @@ func (c *coordinator) buildAgent(ctx context.Context, agent config.Agent, isSubA
 		return nil
 	})
 
-	build.Go(func() error {
+	ready.Go(func() error {
 		tools, err := c.buildTools(initCtx, agent, isSubAgent)
 		if err != nil {
 			return err
@@ -1183,152 +1237,131 @@ func (c *coordinator) buildAgent(ctx context.Context, agent config.Agent, isSubA
 		return nil
 	})
 
-	go func() {
-		err := build.Wait()
-		// Untracked before the settle: the work is done, and a teardown
-		// that already snapshotted the latch still returns on the settle.
-		c.untrackBuild(ready)
-		ready.settle(err)
-	}()
-
 	return result, nil
 }
 
-// trackBuild records an agent build's readiness latch as in flight
-// (#515).
-func (c *coordinator) trackBuild(r *readiness) {
-	c.buildsMu.Lock()
-	defer c.buildsMu.Unlock()
-	if c.builds == nil {
-		c.builds = make(map[*readiness]struct{})
-	}
-	c.builds[r] = struct{}{}
-}
-
-// untrackBuild drops a finished build's latch (#515).
-func (c *coordinator) untrackBuild(r *readiness) {
-	c.buildsMu.Lock()
-	defer c.buildsMu.Unlock()
-	delete(c.builds, r)
-}
-
-// waitAgentBuilds blocks until no agent build's background work is in
-// flight, or ctx ends (#515). A build that starts while it waits — a run
-// that was mid-rebuild when teardown began — is waited on too. Each
-// latch is a one-shot channel, never a shared WaitGroup, so a build
-// starting during the wait cannot trip Go 1.27's reuse panic (#298).
-func (c *coordinator) waitAgentBuilds(ctx context.Context) error {
-	for {
-		c.buildsMu.Lock()
-		pending := make([]*readiness, 0, len(c.builds))
-		for r := range c.builds {
-			pending = append(pending, r)
-		}
-		c.buildsMu.Unlock()
-		if len(pending) == 0 {
-			return nil
-		}
-		for _, r := range pending {
-			select {
-			case <-r.done:
-			case <-ctx.Done():
-				return fmt.Errorf("%d agent builds still running: %w", len(pending), ctx.Err())
-			}
-		}
-	}
-}
-
-func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubAgent bool) ([]fantasy.AgentTool, error) {
-	// One snapshot for the whole palette: SetInteractive may flip the
-	// mode mid-build, and a torn palette (question without dispatch) is
-	// worse than either mode alone.
+// effectiveToolNames narrows an agent's configured tool list to the tools
+// this coordinator actually attaches. Run mode decides how delegation
+// reports back: a TUI can receive a subagent's report as a later turn, a
+// headless run exits before one could arrive, so delegation blocks there and
+// detaches here. Subagents get neither, since they can neither fan out nor
+// ask questions. LSP tools exist only while LSP is configured or automatic.
+func (c *coordinator) effectiveToolNames(agentCfg config.Agent, isSubAgent bool) []string {
+	// Reads of the config stay inside the closures below, so a
+	// coordinator built without one still answers for tools that do not
+	// depend on it.
 	interactive := c.isInteractive()
+	taskDisabled := func() bool {
+		if c.cfg == nil {
+			return false
+		}
+		taskCfg, ok := c.cfg.Config().Agents[config.AgentTask]
+		return ok && taskCfg.Disabled
+	}
+	upstreamSubagents := func() bool {
+		if c.cfg == nil {
+			return false
+		}
+		opts := c.cfg.Config().Options
+		return opts != nil && opts.UpstreamSubagents
+	}
+	hasDispatchAgent := func() bool { return c.cfg != nil && hasEnabledDispatchAgent(c.cfg.Config()) }
+	return slices.DeleteFunc(slices.Clone(agentCfg.AllowedTools), func(name string) bool {
+		switch name {
+		case tools.DiagnosticsToolName, tools.ReferencesToolName, tools.LSPRestartToolName,
+			tools.SymbolsToolName, tools.DefinitionToolName, tools.CallHierarchyToolName,
+			tools.RenameToolName, tools.ReplaceSymbolToolName:
+			return !c.lspEnabled()
+		case tools.QuestionToolName:
+			return isSubAgent || !interactive
+		case AgentToolName:
+			// A disabled task agent takes the agent tool off the main
+			// agents' palettes: there is no sub-agent to run. An
+			// interactive session trades the blocking agent for the
+			// detached pair, but only while that pair is on: with
+			// upstream's detached tools off, agent stays so a session
+			// still has one way to delegate.
+			return taskDisabled() || isSubAgent || (interactive && upstreamSubagents())
+		case AgentDispatchToolName, AgentSendToolName, AgentStatusToolName, AgentStopToolName:
+			return isSubAgent || !interactive || !upstreamSubagents()
+		case DispatchAgentToolName, MessageAgentToolName, CancelDispatchToolName, ApplyDispatchToolName, DismissDispatchToolName:
+			// Worktree dispatch is a main-agent, interactive tool: a
+			// dispatch from inside a dispatch would recurse across the
+			// isolation boundary, and a non-interactive run exits with
+			// the parent's turn, leaving nothing to deliver into.
+			return isSubAgent || !interactive || !hasDispatchAgent()
+		}
+		return false
+	})
+}
 
-	// Effective palette: the definition's allow list (#432) minus the
-	// user's disabled tools, applied last so a definition can never
-	// widen user policy. A disabled task agent takes the `agent` tool
-	// off the main agents' palettes — there is no sub-agent to run —
-	// and with no enabled dispatch agent the dispatch, message, cancel,
-	// apply, and dismiss tools have nothing to act on.
-	allowedTools := effectiveToolNames(agent.AllowedTools, c.cfg.Config().Options.DisabledTools)
-	if taskCfg, ok := c.cfg.Config().Agents[config.AgentTask]; ok && taskCfg.Disabled {
-		allowedTools = slices.DeleteFunc(allowedTools, func(name string) bool {
-			return name == AgentToolName
-		})
-	}
-	if !hasEnabledDispatchAgent(c.cfg.Config()) {
-		allowedTools = slices.DeleteFunc(allowedTools, func(name string) bool {
-			return name == DispatchAgentToolName || name == MessageAgentToolName || name == CancelDispatchToolName ||
-				name == ApplyDispatchToolName || name == DismissDispatchToolName
-		})
-	}
+// lspEnabled reports whether LSPs are configured or auto_lsp is on (nil or true).
+func (c *coordinator) lspEnabled() bool {
+	cfg := c.cfg.Config()
+	return len(cfg.LSP) > 0 || cfg.Options.AutoLSP == nil || *cfg.Options.AutoLSP
+}
+
+// buildTools builds an agent's tools.
+func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubAgent bool) ([]fantasy.AgentTool, error) {
+	allowed := c.effectiveToolNames(agent, isSubAgent)
 
 	var allTools []fantasy.AgentTool
-	if slices.Contains(allowedTools, AgentToolName) {
-		agentTool, err := c.agentTool(ctx)
+	if slices.Contains(allowed, AgentToolName) {
+		agentTool, err := c.agentTool(ctx, agent.ID)
 		if err != nil {
 			return nil, err
 		}
 		allTools = append(allTools, agentTool)
 	}
+	if slices.Contains(allowed, AgentDispatchToolName) {
+		dispatchTool, err := c.agentDispatchTool(ctx, agent.ID)
+		if err != nil {
+			return nil, err
+		}
+		allTools = append(allTools, dispatchTool)
+	}
+	if slices.Contains(allowed, AgentSendToolName) {
+		allTools = append(allTools, c.agentSendTool())
+	}
+	if slices.Contains(allowed, AgentStatusToolName) {
+		allTools = append(allTools, c.agentStatusTool())
+	}
+	if slices.Contains(allowed, AgentStopToolName) {
+		allTools = append(allTools, c.agentStopTool())
+	}
 
-	if slices.Contains(allowedTools, tools.AgenticFetchToolName) {
-		agenticFetchTool, err := c.agenticFetchTool(ctx, nil)
+	// The fork's worktree dispatch family (#64): dispatch_agent starts
+	// an isolated agent, message_agent steers it (#312), cancel_dispatch
+	// stops it (#373), and apply_dispatch and dismiss_dispatch act on
+	// its finished work (#368). effectiveToolNames decides whether the
+	// palette carries them at all.
+	if slices.Contains(allowed, DispatchAgentToolName) {
+		allTools = append(allTools, c.dispatchTool())
+	}
+	if slices.Contains(allowed, MessageAgentToolName) {
+		allTools = append(allTools, c.messageAgentTool())
+	}
+	if slices.Contains(allowed, CancelDispatchToolName) {
+		allTools = append(allTools, c.cancelDispatchTool())
+	}
+	if slices.Contains(allowed, ApplyDispatchToolName) {
+		allTools = append(allTools, c.applyDispatchTool())
+	}
+	if slices.Contains(allowed, DismissDispatchToolName) {
+		allTools = append(allTools, c.dismissDispatchTool())
+	}
+
+	if slices.Contains(allowed, tools.AgenticFetchToolName) {
+		agenticFetchTool, err := c.agenticFetchTool(ctx, nil, allowed)
 		if err != nil {
 			return nil, err
 		}
 		allTools = append(allTools, agenticFetchTool)
 	}
 
-	// Worktree dispatch (#64) is a coder-level tool. Sub-agents never
-	// get it: dispatching from inside a dispatch would recurse across
-	// the isolation boundary the dispatch toolchain enforces. It is also
-	// interactive-only (#387): a non-interactive `crush run` exits when
-	// the parent's turn ends, so a dispatch would die mid-run with its
-	// result undelivered.
-	if !isSubAgent && interactive && slices.Contains(allowedTools, DispatchAgentToolName) {
-		allTools = append(allTools, c.dispatchTool())
-	}
-
-	// Mid-run message injection (#312) is the model-facing front door of
-	// the injection queue. Main agents only: a dispatched agent steering
-	// a sibling would cross the same isolation boundary the dispatch
-	// toolchain enforces, and worker-to-worker routing is deliberately
-	// deferred (A2A epic #67). Interactive-only for the same reason
-	// dispatch is (#387): a non-interactive run ends with the parent's
-	// turn, so there is no live run left to inject into.
-	if !isSubAgent && interactive && slices.Contains(allowedTools, MessageAgentToolName) {
-		allTools = append(allTools, c.messageAgentTool())
-	}
-
-	// On-demand cancel (#373) is the model-facing front door for stopping
-	// one dispatched agent. It rides the same gate as dispatch and
-	// message: main agents only, interactive only — the same reasons
-	// apply, and a tool with nothing running behind it is dead weight.
-	if !isSubAgent && interactive && slices.Contains(allowedTools, CancelDispatchToolName) {
-		allTools = append(allTools, c.cancelDispatchTool())
-	}
-
-	// Apply and dismiss (#368) are the model-facing front door for the
-	// review decision a finished dispatch's terminal message asks for.
-	// They ride the same gate as cancel: main agents only, interactive
-	// only — a non-interactive run exits with the parent's turn, so
-	// nothing is left to apply or dismiss.
-	if !isSubAgent && interactive && slices.Contains(allowedTools, ApplyDispatchToolName) {
-		allTools = append(allTools, c.applyDispatchTool())
-	}
-	if !isSubAgent && interactive && slices.Contains(allowedTools, DismissDispatchToolName) {
-		allTools = append(allTools, c.dismissDispatchTool())
-	}
-
-	// Get the model name for the agent: an explicit pin (#432) names it,
-	// otherwise the agent's slot does.
+	// Get the model name for the agent
 	modelID := ""
-	if agent.ModelRef != nil {
-		if model := c.cfg.Config().GetModel(agent.ModelRef.Provider, agent.ModelRef.Model); model != nil {
-			modelID = model.ID
-		}
-	} else if modelCfg, ok := c.cfg.Config().Models[agent.Model]; ok {
+	if modelCfg, ok := c.cfg.Config().Models[agent.Model]; ok {
 		if model := c.cfg.Config().GetModel(modelCfg.Provider, modelCfg.Model); model != nil {
 			modelID = model.ID
 		}
@@ -1336,148 +1369,81 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 
 	logFile := filepath.Join(c.cfg.Config().Options.DataDirectory, "logs", "crush.log")
 
-	// Effective bash allow-list: config-file values plus any runtime overrides
-	// from --allow-commands / --allow-all-commands (or their env vars). The
-	// overrides live on the store rather than in Options so they survive the
-	// config reloads triggered by MCP reconnects and model changes.
-	bashOpts := c.cfg.Config().Options
-	bashOverrides := c.cfg.Overrides()
-	allowedCommands := append(append([]string{}, bashOpts.AllowedCommands...), bashOverrides.AllowedCommands...)
-	allowAllCommands := bashOpts.AllowAllCommands || bashOverrides.AllowAllCommands
-
-	// Build hook runner if PreToolUse hooks are configured.
-	var hookRunner *hooks.Runner
-	if preToolHooks := c.cfg.Config().Hooks[hooks.EventPreToolUse]; len(preToolHooks) > 0 {
-		hookRunner = hooks.NewRunner(preToolHooks, c.cfg.WorkingDir(), c.cfg.WorkingDir())
+	jobs := tools.NewBackgroundJobs(c.shellOwner, c.sessions, c.roots)
+	if c.interactive && !isSubAgent {
+		jobs = jobs.WithReports(c.reportJob)
 	}
-
 	allTools = append(
 		allTools,
-		tools.NewBashTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Options.DataDirectory, c.cfg.Config().Options.Attribution, modelID, allowedCommands, allowAllCommands),
-		tools.NewCrushInfoTool(c.cfg, c.lspManager, c.allSkills, c.activeSkills, c.skillTracker, c.semanticStore),
+		tools.NewBashTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Options.DataDirectory, c.cfg.Config().Options.Attribution, modelID, c.cfg.Config().Options.GetMaxBackgroundJobs(), c.cfg.Config().Options.GetCoreutils(), c.bashPermissions(c.cfg.Config().Permissions), jobs, c.toolProgress, tools.WithAllowAllCommands(c.bashAllowAllCommands())),
+		tools.NewCrushInfoTool(c.cfg, c.lspManager, c.skillsMgr.AllSkills(), c.skillsMgr.ActiveSkills(), c.skillTracker, c.semanticStore),
 		tools.NewCrushLogsTool(logFile),
 		tools.NewCronCreateTool(c.cronStore),
 		tools.NewCronListTool(c.cronStore),
 		tools.NewCronDeleteTool(c.cronStore),
-		tools.NewJobOutputTool(c.cfg.Config().Options.DataDirectory),
-		tools.NewJobKillTool(),
+		tools.NewJobOutputTool(c.cfg.Config().Options.DataDirectory, jobs, c.toolProgress),
+		tools.NewJobKillTool(jobs),
+		tools.NewJobListTool(jobs),
 		tools.NewDownloadTool(c.permissions, c.cfg.WorkingDir(), nil),
 		tools.NewEditTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 		tools.NewMultiEditTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 		tools.NewFetchTool(c.permissions, c.cfg.WorkingDir(), nil),
-		tools.NewGlobTool(c.cfg.WorkingDir(), c.cfg.Config().Tools.Glob),
-		tools.NewGrepTool(c.cfg.WorkingDir(), c.cfg.Config().Tools.Grep),
 		tools.NewLsTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Tools.Ls),
 		tools.NewSourcegraphTool(nil),
 		tools.NewTodosTool(c.sessions),
-		tools.NewViewTool(c.lspManager, c.permissions, c.filetracker, c.skillTracker, c.cfg.WorkingDir(), c.cfg.Config().Options.SkillsPaths...),
 		tools.NewWriteTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 	)
+	allTools = append(allTools, c.readTools(c.cfg.WorkingDir(), true)...)
 
-	// Question tool is interactive-only and not available to sub-agents.
-	if !isSubAgent && interactive {
-		allTools = append(allTools, tools.NewQuestionTool(c.questions))
-	}
-
-	// Add LSP tools if user has configured LSPs or auto_lsp is enabled (nil or true).
-	if len(c.cfg.Config().LSP) > 0 || c.cfg.Config().Options.AutoLSP == nil || *c.cfg.Config().Options.AutoLSP {
-		allTools = append(
-			allTools,
-			tools.NewDiagnosticsTool(c.lspManager),
-			tools.NewReferencesTool(c.lspManager),
-			tools.NewLSPRestartTool(c.lspManager),
-			tools.NewSymbolsTool(c.lspManager),
-			tools.NewDefinitionTool(c.lspManager),
-			tools.NewCallHierarchyTool(c.lspManager),
-			tools.NewRenameTool(c.lspManager, c.permissions, c.history, c.filetracker),
-			tools.NewReplaceSymbolTool(c.lspManager, c.permissions, c.history, c.filetracker),
-		)
-	}
-
-	// Semantic search tools are registered only when an embedding
-	// provider is configured and the store initialised — the same
-	// conditional-registration style as the LSP and MCP blocks above.
+	// Semantic search needs both the index and the embedding client;
+	// without them the tools are not registered at all.
 	if c.semanticStore != nil && c.semanticClient != nil {
 		allTools = append(
 			allTools,
-			tools.NewSemanticSearchTool(c.cfg, c.semanticStore, c.semanticClient),
 			tools.NewSemanticIndexTool(c.cfg, c.semanticStore, c.semanticSymbols, c.cfg.WorkingDir()),
+			tools.NewSemanticSearchTool(c.cfg, c.semanticStore, c.semanticClient),
 		)
 	}
+
+	// Interactive-only, and never given to subagents; effectiveToolNames
+	// is what decides both.
+	if slices.Contains(allowed, tools.QuestionToolName) {
+		allTools = append(allTools, tools.NewQuestionTool(c.questions))
+	}
+
+	allTools = append(
+		allTools,
+		tools.NewDiagnosticsTool(c.lspManager),
+		tools.NewReferencesTool(c.lspManager, c.cfg.WorkingDir()),
+		tools.NewLSPRestartTool(c.lspManager),
+		tools.NewSymbolsTool(c.lspManager),
+		tools.NewDefinitionTool(c.lspManager, c.cfg.WorkingDir()),
+		tools.NewCallHierarchyTool(c.lspManager, c.cfg.WorkingDir()),
+		tools.NewRenameTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
+		tools.NewReplaceSymbolTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
+	)
 
 	if len(c.cfg.Config().MCP) > 0 {
 		allTools = append(
 			allTools,
 			tools.NewListMCPResourcesTool(c.cfg, c.permissions),
 			tools.NewReadMCPResourceTool(c.cfg, c.permissions),
-			tools.NewListMCPPromptsTool(c.cfg, c.permissions),
-			tools.NewCallMCPPromptTool(c.cfg, c.permissions),
 		)
 	}
 
+	allTools = append(allTools, tools.GetCustomTools(c.permissions, c.cfg, c.cfg.WorkingDir(), c.cfg.Config().Options.DataDirectory)...)
+
 	var filteredTools []fantasy.AgentTool
 	for _, tool := range allTools {
-		if slices.Contains(allowedTools, tool.Info().Name) {
+		if slices.Contains(allowed, tool.Info().Name) {
 			filteredTools = append(filteredTools, tool)
 		}
 	}
 
-	filteredTools = append(filteredTools, filterMCPTools(agent, tools.GetMCPTools(c.permissions, c.cfg, c.cfg.WorkingDir()))...)
-	slices.SortFunc(filteredTools, func(a, b fantasy.AgentTool) int {
-		return strings.Compare(a.Info().Name, b.Info().Name)
-	})
-
-	// Wrap tools with hook interception for the top-level agent only.
-	// Sub-agents (the `agent` task tool, `agentic_fetch`, etc.) run
-	// without hook interception to avoid firing the user's hook N times
-	// per delegated turn. The top-level invocation of the sub-agent tool
-	// itself is still wrapped from the coder's side.
-	filteredTools = wrapToolsWithHooks(filteredTools, hookRunner, isSubAgent)
-
-	return filteredTools, nil
-}
-
-// effectiveToolNames computes an agent's effective tool list: the
-// definition's resolved allow list minus the user's disabled tools,
-// applied last so a definition can never widen user policy (#432).
-// The returned slice is a fresh copy; the definition's list is shared.
-func effectiveToolNames(allowed, disabled []string) []string {
-	return slices.DeleteFunc(slices.Clone(allowed), func(name string) bool {
-		return slices.Contains(disabled, name)
-	})
-}
-
-// hasEnabledDispatchAgent reports whether any builtin dispatch-role
-// agent is enabled (#432). With none, the dispatch and message tools
-// have nothing to act on and stay off the palette.
-func hasEnabledDispatchAgent(c *config.Config) bool {
-	for _, a := range c.Agents {
-		if a.Role == config.AgentRoleDispatch && a.Runtime == config.AgentRuntimeBuiltin && !a.Disabled {
-			return true
-		}
-	}
-	return false
-}
-
-// mcpAgentTool is the slice of *tools.Tool filterMCPTools reads: the
-// tool itself plus the server and tool names it is filtered by.
-type mcpAgentTool interface {
-	fantasy.AgentTool
-	Name() string
-	MCP() string
-	MCPToolName() string
-}
-
-// filterMCPTools keeps the MCP tools an agent's definition allows
-// (#432): a nil AllowedMCP means no restriction, an empty one allows
-// no MCP tools, and entries allow a whole server or named tools on it
-// (the config resolves server:tool pairs on load).
-func filterMCPTools[T mcpAgentTool](agent config.Agent, mcpTools []T) []fantasy.AgentTool {
-	var filtered []fantasy.AgentTool
-	for _, tool := range mcpTools {
+	for _, tool := range tools.GetMCPTools(c.permissions, c.cfg, c.cfg.WorkingDir()) {
 		if agent.AllowedMCP == nil {
 			// No MCP restrictions
-			filtered = append(filtered, tool)
+			filteredTools = append(filteredTools, tool)
 			continue
 		}
 		if len(agent.AllowedMCP) == 0 {
@@ -1486,113 +1452,100 @@ func filterMCPTools[T mcpAgentTool](agent config.Agent, mcpTools []T) []fantasy.
 			break
 		}
 
-		for mcp, names := range agent.AllowedMCP {
+		for mcp, tools := range agent.AllowedMCP {
 			if mcp != tool.MCP() {
 				continue
 			}
-			if len(names) == 0 || slices.Contains(names, tool.MCPToolName()) {
-				filtered = append(filtered, tool)
+			if len(tools) == 0 || slices.Contains(tools, tool.MCPToolName()) {
+				filteredTools = append(filteredTools, tool)
 				break
 			}
 			slog.Debug("MCP not allowed", "tool", tool.Name(), "agent", agent.Name)
 		}
 	}
-	return filtered
+	slices.SortFunc(filteredTools, func(a, b fantasy.AgentTool) int {
+		return strings.Compare(a.Info().Name, b.Info().Name)
+	})
+
+	// Wrap tools with hook interception for the top-level agent only.
+	// Subagents (the `agent` task tool, `agentic_fetch`, etc.) run
+	// without hook interception to avoid firing the user's hook N times
+	// per delegated turn. The top-level invocation of the subagent tool
+	// itself is still wrapped from the coder's side.
+	filteredTools = wrapToolsWithHooks(filteredTools, c.hookRunner, isSubAgent)
+
+	return filteredTools, nil
 }
 
-// agentModel returns the model an agent's session runs on, given the
-// configured slots (#432). The session agent runs on its large slot, so
-// an agent whose definition names the small slot gets the small model
-// there, and an agent pinned to an explicit provider and model gets the
-// pin. The small slot stays the user's small model for auxiliary work
-// either way.
-func (c *coordinator) agentModel(ctx context.Context, agent config.Agent, large, small Model, isSubAgent bool) (Model, error) {
-	switch {
-	case agent.ModelRef != nil:
-		return c.buildModelFromSelected(ctx, config.SelectedModel{
-			Provider: agent.ModelRef.Provider,
-			Model:    agent.ModelRef.Model,
-		}, isSubAgent)
-	case agent.Model == config.SelectedModelTypeSmall:
-		return small, nil
-	default:
-		return large, nil
+// readTools returns the glob, grep and view tools rooted at workingDir.
+// withSkills lets view read the configured skills too.
+func (c *coordinator) readTools(workingDir string, withSkills bool) []fantasy.AgentTool {
+	tracker, skillsPaths := (*skills.Tracker)(nil), []string(nil)
+	if withSkills {
+		tracker, skillsPaths = c.skillTracker, c.skillsMgr.ResolvedPaths()
+	}
+	return []fantasy.AgentTool{
+		tools.NewGlobTool(c.permissions, workingDir, c.cfg.Config().Tools.Glob),
+		tools.NewGrepTool(c.permissions, workingDir, c.cfg.Config().Tools.Grep),
+		tools.NewViewTool(c.lspManager, c.permissions, c.filetracker, tracker, workingDir, skillsPaths...),
 	}
 }
 
-// buildAgentModels resolves the configured large and small model slots.
-// agentModel picks which one an agent runs on, or its explicit pin
-// (#432).
-func (c *coordinator) buildAgentModels(ctx context.Context, isSubAgent bool) (Model, Model, error) {
-	largeModelCfg, ok := c.cfg.Config().Models[config.SelectedModelTypeLarge]
+// buildModelFromSelection builds the model for an explicit selection,
+// rather than one of the configured slots. A per-dispatch model override
+// goes through here, so an override gets everything a configured model
+// gets: provider construction, catalog resolution, request timeouts, and
+// the provider-specific wrappers.
+func (c *coordinator) buildModelFromSelection(ctx context.Context, modelCfg config.SelectedModel, isSubAgent bool) (Model, error) {
+	providerCfg, ok := c.cfg.Config().Providers.Get(modelCfg.Provider)
 	if !ok {
-		return Model{}, Model{}, errLargeModelNotSelected
+		return Model{}, fmt.Errorf("%s %w", modelCfg.Provider, errModelProviderNotConfigured)
 	}
-	smallModelCfg, ok := c.cfg.Config().Models[config.SelectedModelTypeSmall]
-	if !ok {
-		return Model{}, Model{}, errSmallModelNotSelected
-	}
-
-	large, err := c.buildModelFromSelected(ctx, largeModelCfg, isSubAgent)
-	if err != nil {
-		return Model{}, Model{}, err
-	}
-	small, err := c.buildModelFromSelected(ctx, smallModelCfg, true)
-	if err != nil {
-		return Model{}, Model{}, err
-	}
-	return large, small, nil
-}
-
-// buildModelFromSelected builds one Model from a selected model: the
-// provider is constructed, the model resolved against the provider's
-// catalog, and the request-timeout and Hyper-credits wrappers applied.
-func (c *coordinator) buildModelFromSelected(ctx context.Context, selected config.SelectedModel, isSubAgent bool) (Model, error) {
-	providerCfg, ok := c.cfg.Config().Providers.Get(selected.Provider)
-	if !ok {
-		return Model{}, fmt.Errorf("%w: %q", errModelProviderNotConfigured, selected.Provider)
-	}
-
-	provider, err := c.buildProvider(providerCfg, selected, isSubAgent)
-	if err != nil {
-		return Model{}, err
-	}
-
 	// Resolve the selected model from the provider's whole catalog: an
 	// API-key model, a ChatGPT subscription model, or a Grok one. The
 	// subscription catalogs live outside Models, so looking only there
 	// strands a Grok/ChatGPT model that catwalk doesn't also publish.
-	catwalkModel := c.cfg.Config().GetModel(selected.Provider, selected.Model)
+	catwalkModel := c.cfg.Config().GetModel(modelCfg.Provider, modelCfg.Model)
 	if catwalkModel == nil {
-		return Model{}, fmt.Errorf("%w: %q in provider %q", errModelNotFound, selected.Model, selected.Provider)
+		return Model{}, fmt.Errorf("%s %w", modelCfg.Model, errModelNotFound)
 	}
 
-	modelID := selected.Model
-	if selected.Provider == openrouter.Name && isExactoSupported(modelID) {
-		modelID += ":exacto"
-	}
-
-	model, err := provider.LanguageModel(ctx, modelID)
+	provider, err := c.buildProvider(providerCfg, modelCfg, isSubAgent, catwalkModel.EffectiveType(providerCfg.Type))
 	if err != nil {
 		return Model{}, err
 	}
 
-	// Bound each request with the configured timeout so unreachable or hung
-	// providers fail instead of blocking a session forever. The wrapper is
-	// applied per request, so retries get a fresh budget each attempt.
-	model = newRequestTimeoutModel(model, c.cfg.Config().Options.GetRequestTimeout())
+	modelID := modelCfg.Model
+	if modelCfg.Provider == openrouter.Name && isExactoSupported(modelID) {
+		modelID += ":exacto"
+	}
+
+	languageModel, err := provider.LanguageModel(ctx, modelID)
+	if err != nil {
+		return Model{}, err
+	}
+
+	// End each request when its turn is cancelled, and bound it with the
+	// configured timeout so unreachable or hung providers fail instead of
+	// blocking a session forever. Retries get a fresh budget each attempt.
+	languageModel = newRequestGuardModel(languageModel, c.cfg.Config().Options.GetRequestTimeout())
+	languageModel = newRefusalRetryModel(languageModel)
 
 	// Hyper completions no longer report the hypercredit balance, so wrap
 	// the Hyper models to fetch it from /v1/credits on every request.
-	if selected.Provider == hyper.Name {
-		model = newHyperCreditsModel(model, c.hyperAPIKey)
+	if modelCfg.Provider == hyper.Name {
+		languageModel = newHyperCreditsModel(languageModel, c.hyperAPIKey)
 	}
 
 	return Model{
-		Model:      model,
-		CatwalkCfg: *catwalkModel,
-		ModelCfg:   selected,
-		FlatRate:   providerCfg.FlatRate,
+		Model:        languageModel,
+		CatwalkCfg:   *catwalkModel,
+		ModelCfg:     modelCfg,
+		FlatRate:     providerCfg.FlatRate,
+		OAuth:        providerCfg.OAuthToken != nil,
+		ProviderName: providerCfg.Name,
+
+		SystemPromptPrefix: providerCfg.SystemPromptPrefix,
 	}, nil
 }
 
@@ -1603,10 +1556,28 @@ func (c *coordinator) hyperAPIKey() string {
 	return config.ResolveHyperAPIKey(c.cfg.Config())
 }
 
-func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map[string]string, providerID string) (fantasy.Provider, error) {
+func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map[string]string, providerID string, isSubAgent bool, token *oauth.Token, gw *oauth.GatewaySpec) (fantasy.Provider, error) {
 	var opts []anthropic.Option
+	var httpClient *http.Client
+	var stripAPIKey bool
 
 	switch {
+	case providerID == string(catwalk.InferenceProviderCopilot):
+		// Copilot's Messages endpoint authenticates with a bearer token and
+		// derives billing from the X-Initiator header, which the Copilot
+		// client sets.
+		// NOTE: Prevent the SDK from picking up the API key from env.
+		os.Setenv("ANTHROPIC_API_KEY", "")
+		headers["Authorization"] = "Bearer " + apiKey
+		httpClient = copilot.NewClient(isSubAgent, c.cfg.Config().Options.Debug)
+	case token != nil:
+		// A subscription login: the OAuth access token is the credential,
+		// carried as a bearer header, with no API key at all. Sending
+		// x-api-key too would make the API answer 401. Strip the header
+		// per client instead of mutating ANTHROPIC_API_KEY in the process
+		// environment, which would break the built-in Anthropic provider.
+		stripAPIKey = true
+		headers["Authorization"] = "Bearer " + token.AccessToken
 	case strings.HasPrefix(apiKey, "Bearer "):
 		// NOTE: Prevent the SDK from picking up the API key from env.
 		os.Setenv("ANTHROPIC_API_KEY", "")
@@ -1628,17 +1599,55 @@ func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map
 		opts = append(opts, anthropic.WithBaseURL(baseURL))
 	}
 
-	if c.cfg.Config().Options.Debug {
-		httpClient := log.NewHTTPClient()
+	if httpClient == nil && c.cfg.Config().Options.Debug {
+		httpClient = log.NewHTTPClient()
+	}
+	if gw != nil {
+		gatewayToken := apiKey
+		if token != nil {
+			gatewayToken = token.AccessToken
+		}
+		adapter, err := gatewayTransport(gw, gatewayToken, c.cfg.Config().Options.Debug)
+		if err != nil {
+			return nil, fmt.Errorf("gateway adapter for provider %s: %w", providerID, err)
+		}
+		httpClient = &http.Client{Transport: adapter}
+	}
+	if stripAPIKey {
+		if httpClient == nil {
+			httpClient = &http.Client{}
+		}
+		httpClient.Transport = stripAPIKeyTransport{base: httpClient.Transport}
+	}
+	if httpClient != nil {
 		opts = append(opts, anthropic.WithHTTPClient(httpClient))
 	}
 	return anthropic.New(opts...)
 }
 
-func (c *coordinator) buildOpenaiProvider(baseURL, apiKey string, headers map[string]string, token *oauth.Token) (fantasy.Provider, error) {
+type stripAPIKeyTransport struct {
+	base http.RoundTripper
+}
+
+func (t stripAPIKeyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Del("X-Api-Key")
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
+}
+
+func (c *coordinator) buildOpenaiProvider(baseURL, apiKey string, headers map[string]string, token *oauth.Token, wireType catwalk.Type) (fantasy.Provider, error) {
 	opts := []openai.Option{
 		openai.WithAPIKey(apiKey),
 		openai.WithUseResponsesAPI(),
+		// Whether a model speaks the Responses API comes from catwalk's
+		// model type, not from a model ID heuristic.
+		openai.WithResponsesAPIFunc(func(string) bool {
+			return wireType == catwalk.TypeResponses
+		}),
 	}
 	var httpClient *http.Client
 	if c.cfg.Config().Options.Debug {
@@ -1669,6 +1678,15 @@ func (c *coordinator) buildOpenaiProvider(baseURL, apiKey string, headers map[st
 }
 
 func (c *coordinator) buildOpenrouterProvider(_, apiKey string, headers map[string]string) (fantasy.Provider, error) {
+	if headers == nil {
+		headers = make(map[string]string)
+	}
+	if _, ok := headers["HTTP-Referer"]; !ok {
+		headers["HTTP-Referer"] = "https://charm.land/crush"
+	}
+	if _, ok := headers["X-Title"]; !ok {
+		headers["X-Title"] = "Crush"
+	}
 	opts := []openrouter.Option{
 		openrouter.WithAPIKey(apiKey),
 	}
@@ -1696,7 +1714,7 @@ func (c *coordinator) buildVercelProvider(_, apiKey string, headers map[string]s
 	return vercel.New(opts...)
 }
 
-func (c *coordinator) buildOpenaiCompatProvider(baseURL, apiKey string, headers map[string]string, extraBody map[string]any, providerID string, isSubAgent bool) (fantasy.Provider, error) {
+func (c *coordinator) buildOpenaiCompatProvider(baseURL, apiKey string, headers map[string]string, extraBody map[string]any, providerID string, isSubAgent bool, wireType catwalk.Type) (fantasy.Provider, error) {
 	opts := []openaicompat.Option{
 		openaicompat.WithBaseURL(baseURL),
 		openaicompat.WithAPIKey(apiKey),
@@ -1704,14 +1722,15 @@ func (c *coordinator) buildOpenaiCompatProvider(baseURL, apiKey string, headers 
 
 	// Set HTTP client based on provider and debug mode.
 	var httpClient *http.Client
+	// Gateway providers route per model between chat completions and the
+	// responses API based on the model's catwalk type.
+	responsesFunc := func(string) bool { return wireType == catwalk.TypeResponses }
 	switch providerID {
 	case string(catwalk.InferenceProviderCopilot):
 		opts = append(
 			opts,
 			openaicompat.WithUseResponsesAPI(),
-			openaicompat.WithResponsesAPIFunc(func(modelID string) bool {
-				return copilotResponsesModels[modelID]
-			}),
+			openaicompat.WithResponsesAPIFunc(responsesFunc),
 		)
 		httpClient = copilot.NewClient(isSubAgent, c.cfg.Config().Options.Debug)
 
@@ -1719,7 +1738,7 @@ func (c *coordinator) buildOpenaiCompatProvider(baseURL, apiKey string, headers 
 		opts = append(
 			opts,
 			openaicompat.WithUseResponsesAPI(),
-			openaicompat.WithResponsesAPIFunc(isOpenCodeResponsesModel),
+			openaicompat.WithResponsesAPIFunc(responsesFunc),
 		)
 
 	case hyper.Name:
@@ -1729,6 +1748,11 @@ func (c *coordinator) buildOpenaiCompatProvider(baseURL, apiKey string, headers 
 			opts,
 			openaicompat.WithLanguageModelOptions(
 				openai.WithLanguageModelHeaderFunc(hyper.HeaderFunc),
+			),
+			// Hyper supports both Brotli and GZip for compressed requests.
+			openaicompat.WithRequestCompression(
+				openaicompat.EncodingBrotli,
+				openaicompat.EncodingGzip,
 			),
 		)
 	}
@@ -1802,13 +1826,27 @@ func (c *coordinator) buildBedrockProvider(apiKey string, headers map[string]str
 	return bedrock.New(opts...)
 }
 
-func (c *coordinator) buildGoogleProvider(baseURL, apiKey string, headers map[string]string) (fantasy.Provider, error) {
+func (c *coordinator) buildGoogleProvider(baseURL, apiKey string, headers map[string]string, providerCfg config.ProviderConfig) (fantasy.Provider, error) {
 	opts := []google.Option{
 		google.WithBaseURL(baseURL),
 		google.WithGeminiAPIKey(apiKey),
 	}
+	var httpClient *http.Client
 	if c.cfg.Config().Options.Debug {
-		httpClient := log.NewHTTPClient()
+		httpClient = log.NewHTTPClient()
+	}
+	if providerCfg.Gateway != nil {
+		token := apiKey
+		if providerCfg.OAuthToken != nil {
+			token = providerCfg.OAuthToken.AccessToken
+		}
+		adapter, err := gatewayTransport(providerCfg.Gateway, token, c.cfg.Config().Options.Debug)
+		if err != nil {
+			return nil, fmt.Errorf("gateway adapter for provider %s: %w", providerCfg.ID, err)
+		}
+		httpClient = &http.Client{Transport: adapter}
+	}
+	if httpClient != nil {
 		opts = append(opts, google.WithHTTPClient(httpClient))
 	}
 	if len(headers) > 0 {
@@ -1835,6 +1873,19 @@ func (c *coordinator) buildGoogleVertexProvider(headers map[string]string, optio
 	return google.New(opts...)
 }
 
+// gatewayTransport puts the adapter under the SDK client so it sees the
+// requests the SDK built, on an HTTP/1.1 base when the gateway pins it.
+func gatewayTransport(gw *oauth.GatewaySpec, token string, debug bool) (*gateway.Adapter, error) {
+	base := http.DefaultTransport
+	if gw.HTTP1 {
+		base = httpx.HTTP1Transport()
+	}
+	if debug {
+		base = &log.HTTPRoundTripLogger{Transport: base}
+	}
+	return gateway.New(gw, token, base)
+}
+
 func (c *coordinator) isAnthropicThinking(model config.SelectedModel) bool {
 	if model.Think {
 		return true
@@ -1843,14 +1894,15 @@ func (c *coordinator) isAnthropicThinking(model config.SelectedModel) bool {
 	return err == nil && opts.Thinking != nil
 }
 
-func (c *coordinator) buildProvider(providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool) (fantasy.Provider, error) {
+func (c *coordinator) buildProvider(providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, wireType catwalk.Type) (fantasy.Provider, error) {
+	wireType = config.NormalizeProviderType(wireType)
 	headers := maps.Clone(providerCfg.ExtraHeaders)
 	if headers == nil {
 		headers = make(map[string]string)
 	}
 
 	// handle special headers for anthropic
-	if providerCfg.Type == anthropic.Name && c.isAnthropicThinking(model) {
+	if wireType == catwalk.TypeMessages && c.isAnthropicThinking(model) {
 		if v, ok := headers["anthropic-beta"]; ok {
 			headers["anthropic-beta"] = v + ",interleaved-thinking-2025-05-14"
 		} else {
@@ -1862,15 +1914,29 @@ func (c *coordinator) buildProvider(providerCfg config.ProviderConfig, model con
 	baseURL, _ := c.cfg.Resolve(providerCfg.BaseURL)
 
 	switch providerCfg.ID {
-	case string(catwalk.InferenceProviderOpenCodeGo), string(catwalk.InferenceProviderOpenCodeZen):
-		if isOpenCodeMessagesModel(providerCfg.ID, model.Model) {
+	case string(catwalk.InferenceProviderBedrock), string(catwalk.InferenceProviderBedrockEurope):
+		return c.buildBedrockProvider(apiKey, headers, providerCfg.ID)
+	case string(catwalk.InferenceProviderAzure):
+		return c.buildAzureProvider(baseURL, apiKey, headers, providerCfg.ExtraParams)
+	case string(catwalk.InferenceProviderVertexAI):
+		return c.buildGoogleVertexProvider(headers, providerCfg.ExtraParams)
+	case string(catwalk.InferenceProviderGemini):
+		return c.buildGoogleProvider(baseURL, apiKey, headers, providerCfg)
+	case string(catwalk.InferenceProviderOpenRouter):
+		return c.buildOpenrouterProvider(baseURL, apiKey, headers)
+	case string(catwalk.InferenceProviderVercel):
+		return c.buildVercelProvider(baseURL, apiKey, headers)
+	case string(catwalk.InferenceProviderCopilot),
+		string(catwalk.InferenceProviderOpenCodeGo), string(catwalk.InferenceProviderOpenCodeZen):
+		// Messages models on the OpenCode gateways are served by the
+		// Anthropic Messages API at the endpoint root, without the /v1
+		// prefix the chat completions and responses endpoints use.
+		if wireType == catwalk.TypeMessages {
 			baseURL = strings.TrimSuffix(baseURL, "/v1")
-			return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID)
+			return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID, isSubAgent, nil, providerCfg.Gateway)
 		}
-	}
-
-	switch providerCfg.Type {
-	case openai.Name:
+		return c.buildOpenaiCompatProvider(baseURL, apiKey, headers, providerCfg.ExtraBody, providerCfg.ID, isSubAgent, wireType)
+	case string(catwalk.InferenceProviderOpenAI):
 		// A ChatGPT login is the provider's single credential: every
 		// request goes through the Codex backend with the OAuth token.
 		token := providerCfg.OAuthToken
@@ -1882,22 +1948,24 @@ func (c *coordinator) buildProvider(providerCfg config.ProviderConfig, model con
 				headers["chatgpt-account-id"] = token.AccountID
 			}
 		}
-		return c.buildOpenaiProvider(baseURL, apiKey, headers, token)
-	case anthropic.Name:
-		return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID)
-	case openrouter.Name:
-		return c.buildOpenrouterProvider(baseURL, apiKey, headers)
-	case vercel.Name:
-		return c.buildVercelProvider(baseURL, apiKey, headers)
-	case azure.Name:
-		return c.buildAzureProvider(baseURL, apiKey, headers, providerCfg.ExtraParams)
-	case bedrock.Name:
-		return c.buildBedrockProvider(apiKey, headers, providerCfg.ID)
-	case google.Name:
-		return c.buildGoogleProvider(baseURL, apiKey, headers)
-	case "google-vertex":
-		return c.buildGoogleVertexProvider(headers, providerCfg.ExtraParams)
-	case openaicompat.Name, hyper.Name:
+		return c.buildOpenaiProvider(baseURL, apiKey, headers, token, wireType)
+	}
+
+	switch wireType {
+	case catwalk.TypeMessages:
+		// A provider that declares its own OAuth flow authenticates with the
+		// login's bearer token rather than an API key; Claude Pro and Max
+		// subscriptions work this way.
+		var token *oauth.Token
+		if providerCfg.UsesOAuth() {
+			token = providerCfg.OAuthToken
+		}
+		return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID, isSubAgent, token, providerCfg.Gateway)
+	case catwalk.TypeResponses:
+		return c.buildOpenaiProvider(baseURL, apiKey, headers, providerCfg.OAuthToken, wireType)
+	case catwalk.TypeCompletions, catwalk.Type(hyper.Name):
+		// Hyper's provider advertises its own type rather than a wire
+		// type; it speaks chat completions.
 		switch providerCfg.ID {
 		case hyper.Name:
 			baseURL = hyper.BaseURL() + "/v1"
@@ -1908,12 +1976,12 @@ func (c *coordinator) buildProvider(providerCfg config.ProviderConfig, model con
 			}
 			providerCfg.ExtraBody["tool_stream"] = true
 		}
-		return c.buildOpenaiCompatProvider(baseURL, apiKey, headers, providerCfg.ExtraBody, providerCfg.ID, isSubAgent)
+		return c.buildOpenaiCompatProvider(baseURL, apiKey, headers, providerCfg.ExtraBody, providerCfg.ID, isSubAgent, wireType)
 	default:
 		// Known custom providers (litellm, llamacpp, lmstudio, ollama,
 		// omlx) are openai-compat under the hood.
 		if discover.IsKnownCustomProvider(string(providerCfg.Type)) {
-			return c.buildOpenaiCompatProvider(baseURL, apiKey, headers, providerCfg.ExtraBody, providerCfg.ID, isSubAgent)
+			return c.buildOpenaiCompatProvider(baseURL, apiKey, headers, providerCfg.ExtraBody, providerCfg.ID, isSubAgent, wireType)
 		}
 		return nil, fmt.Errorf("provider type not supported: %q", providerCfg.Type)
 	}
@@ -1940,9 +2008,22 @@ func (c *coordinator) BeginAccepted(sessionID string) *AcceptedRun {
 }
 
 func (c *coordinator) Cancel(sessionID string) {
+	// Detached subagents outlive the turn that started them, so cancelling
+	// the parent's turn leaves them running; they report back when they
+	// finish, like a background job. Cancelling a subagent's own session
+	// stops that subagent.
+	for _, entry := range c.dispatched.Seq2() {
+		if entry.SessionID == sessionID {
+			entry.stop("cancelled by the user")
+		}
+	}
 	c.currentAgent().Cancel(sessionID)
 }
 
+// CancelAll stops everything, detached subagents included. It is the
+// shutdown path, so the subagents are stopped without reporting: nobody is
+// left to read a report, and the next run on each parent session reports
+// them as interrupted instead.
 func (c *coordinator) CancelAll() {
 	// Shutdown begins before any run is canceled (#372). Canceling the
 	// main agent ends its runs, every run end fires the pending-result
@@ -1954,39 +2035,38 @@ func (c *coordinator) CancelAll() {
 	// Quitting stops dispatched agents too (#372): they run on detached
 	// contexts, so the agent cancel above never reaches them.
 	c.cancelDispatchesForShutdown()
-	// Agent builds outlive the runs that start them (#515): every run
-	// rebuilds the tool palette, and the sub-agent built there renders
-	// its system prompt — git status in the working directory — on a
-	// detached goroutine. The work cannot be canceled without killing git
-	// mid-write and leaving its index.lock behind, so shutdown waits for
-	// it, bounded like the agent and dispatch waits above.
-	ctx, cancel := context.WithTimeout(context.Background(), agentBuildShutdownWait)
-	defer cancel()
-	if err := c.waitAgentBuilds(ctx); err != nil {
-		slog.Warn("Agent build still running after shutdown wait", "error", err)
-	}
+	c.stopAllDispatched(stopForShutdown, 5*time.Second)
+	c.stopBackgroundRefreshes(backgroundRefreshShutdownWait)
 }
-
-// agentBuildShutdownWait bounds CancelAll's wait for in-flight agent
-// builds (#515), matching sessionAgent.CancelAll's own bound.
-const agentBuildShutdownWait = 5 * time.Second
 
 func (c *coordinator) ClearQueue(sessionID string) {
 	c.currentAgent().ClearQueue(sessionID)
 }
 
-// ListCronTasks returns the scheduled tasks belonging to sessionID.
-func (c *coordinator) ListCronTasks(sessionID string) []scheduler.Task {
-	return c.cronStore.List(sessionID)
+func (c *coordinator) AddNote(sessionID, text string) {
+	c.currentAgent().AddNote(sessionID, text)
 }
 
 func (c *coordinator) IsBusy() bool {
 	return c.currentAgent().IsBusy()
 }
 
+// IsSessionBusy reports whether anything is working on sessionID, subagents
+// included. Readers use it to decide whether a half-written session is dead
+// and safe to settle, so it must not miss a subagent running on an agent
+// instance other than the main one.
 func (c *coordinator) IsSessionBusy(sessionID string) bool {
-	return c.currentAgent().IsSessionBusy(sessionID)
+	for _, agent := range c.agents {
+		if agent.HasPendingWork(sessionID) {
+			return true
+		}
+	}
+	return c.subSessionBusy(sessionID)
 }
+
+func (c *coordinator) SetHostContext(hc proto.HostContext) { c.hostContext.Set(hc) }
+
+func (c *coordinator) HostContext() proto.HostContext { return c.hostContext.Get() }
 
 func (c *coordinator) Model() Model {
 	return c.currentAgent().Model()
@@ -2000,29 +2080,21 @@ func (c *coordinator) UpdateModels(ctx context.Context) error {
 	c.cfg.RefetchOpenAIChatGPTModels(ctx)
 	c.cfg.RefetchGrokModels(ctx)
 
+	// Callers may have changed a credential in place.
+	if err := c.rebuildModels(ctx); err != nil {
+		return err
+	}
 	agent, name := c.activeAgent()
 	return c.updateAgentModels(ctx, agent, name)
 }
 
-// updateAgentModels rebuilds the model and tool configuration for the
-// given agent from the current config.
+// updateAgentModels rebuilds the given agent's tools from the current
+// config. Models refresh on their own when the config moves.
 func (c *coordinator) updateAgentModels(ctx context.Context, agent SessionAgent, name string) error {
 	agentCfg, ok := c.cfg.Config().Agents[name]
 	if !ok {
 		return fmt.Errorf("%w: %s", errMainAgentNotFound, name)
 	}
-
-	// build the models again so we make sure we get the latest config,
-	// keeping the agent's own slot or pin (#432)
-	large, small, err := c.buildAgentModels(ctx, false)
-	if err != nil {
-		return err
-	}
-	large, err = c.agentModel(ctx, agentCfg, large, small, false)
-	if err != nil {
-		return err
-	}
-	agent.SetModels(large, small)
 
 	tools, err := c.buildTools(ctx, agentCfg, false)
 	if err != nil {
@@ -2042,7 +2114,11 @@ func (c *coordinator) QueuedPromptsList(sessionID string) []string {
 
 func (c *coordinator) Summarize(ctx context.Context, sessionID string) error {
 	agent := c.currentAgent()
-	providerCfg, ok := c.cfg.Config().Providers.Get(agent.Model().ModelCfg.Provider)
+	model, err := c.modelForSession(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	providerCfg, ok := c.cfg.Config().Providers.Get(model.ModelCfg.Provider)
 	if !ok {
 		return errModelProviderNotConfigured
 	}
@@ -2053,7 +2129,9 @@ func (c *coordinator) Summarize(ctx context.Context, sessionID string) error {
 
 	// Auth failures during summarize flow through fantasy's OnAuthRefresh,
 	// the same path used by regular turns.
-	return agent.Summarize(ctx, sessionID, getProviderOptions(agent.Model(), providerCfg), c.makeAuthRefreshCallback(providerCfg))
+	opts := getProviderOptions(model, providerCfg)
+	injectOpenrouterSessionID(opts, sessionID)
+	return agent.Summarize(ctx, sessionID, model, opts, c.makeAuthRefreshCallback(providerCfg))
 }
 
 // GenerateTitle generates a session title using the current agent.
@@ -2065,13 +2143,154 @@ func (c *coordinator) GenerateTitle(ctx context.Context, sessionID, prompt strin
 	agent.GenerateTitle(ctx, sessionID, prompt)
 }
 
-// refreshTokenIfExpired proactively refreshes the OAuth token if it has expired.
+// refreshTokenIfExpired brings the OAuth credential up to date before a
+// turn uses it.
+//
+// It reconciles with disk first, then renews: early and in the background
+// when the token is merely nearing its deadline, and inline only once it
+// has crossed it.
+//
+// Every outcome is logged. A turn that should have refreshed and did not
+// looks exactly like one that had nothing to do, so without the skip line
+// there is no way to tell a broken expiry check from a healthy token.
 func (c *coordinator) refreshTokenIfExpired(ctx context.Context, providerCfg config.ProviderConfig) error {
-	if providerCfg.OAuthToken == nil || !providerCfg.OAuthToken.IsExpired() {
+	if providerCfg.OAuthToken == nil {
 		return nil
 	}
-	slog.Debug("Token needs to be refreshed", "provider", providerCfg.ID)
-	return c.refreshOAuth2Token(ctx, providerCfg)
+
+	// Disk is the authority on which credential is current, since a peer
+	// may have rotated ours away while this session sat idle. Reconcile
+	// before judging expiry so the decision is made against the live
+	// token rather than against a snapshot from hours ago.
+	if adopted, err := c.cfg.AdoptNewerDiskToken(config.ScopeGlobal, providerCfg.ID); err != nil {
+		slog.Warn("Failed to reconcile the OAuth token with disk",
+			"provider", providerCfg.ID, "error", err)
+	} else if adopted {
+		if current, ok := c.cfg.Config().Providers.Get(providerCfg.ID); ok {
+			providerCfg = current
+		}
+		if err := c.rebuildModels(ctx); err != nil {
+			return err
+		}
+	}
+
+	token := providerCfg.OAuthToken
+	if token.IsExpired() {
+		slog.Info("OAuth token expired, refreshing before the turn",
+			"provider", providerCfg.ID,
+			"refresh_token", token.Fingerprint(),
+			"expires_in_s", token.ExpiresInSeconds())
+		return c.refreshOAuth2Token(ctx, providerCfg)
+	}
+
+	if token.ShouldRefreshAhead() {
+		c.refreshOAuth2TokenAhead(ctx, providerCfg)
+		return nil
+	}
+
+	slog.Debug("OAuth token still valid, not refreshing",
+		"provider", providerCfg.ID,
+		"refresh_token", token.Fingerprint(),
+		"expires_in_s", token.ExpiresInSeconds())
+	return nil
+}
+
+// refreshOAuth2TokenAhead renews a credential that is nearing its deadline
+// without making the turn wait for it. The current token is still good, so
+// a failure here costs nothing: the turn proceeds, and if the renewal never
+// lands the inline path picks it up once the token actually expires.
+//
+// The work is detached from the turn's context so that finishing or
+// cancelling the turn does not abort an exchange already in flight, since
+// abandoning one halfway is how a rotated token gets lost. At most one
+// renewal per provider runs at a time, none start once shutdown has begun,
+// and shutdown waits for the ones running to save their result.
+func (c *coordinator) refreshOAuth2TokenAhead(ctx context.Context, providerCfg config.ProviderConfig) {
+	c.bgRefreshMu.Lock()
+	if c.bgRefreshClosed || c.bgRefreshInFlight[providerCfg.ID] {
+		c.bgRefreshMu.Unlock()
+		return
+	}
+	if c.bgRefreshInFlight == nil {
+		c.bgRefreshInFlight = make(map[string]bool)
+	}
+	if c.bgRefreshCtx == nil {
+		c.bgRefreshCtx, c.bgRefreshCancel = context.WithCancel(context.Background())
+	}
+	shutdownCtx := c.bgRefreshCtx
+	c.bgRefreshInFlight[providerCfg.ID] = true
+	c.bgRefreshes.Add(1)
+	c.bgRefreshMu.Unlock()
+
+	token := providerCfg.OAuthToken
+	slog.Info("OAuth token nearing expiry, refreshing ahead of the turn",
+		"provider", providerCfg.ID,
+		"refresh_token", token.Fingerprint(),
+		"expires_in_s", token.ExpiresInSeconds())
+
+	// Detached from the turn, but cancelled when shutdown begins. The store
+	// checks this context while waiting for the refresh lock and right
+	// before the exchange; once an exchange has started it runs to
+	// completion regardless, and shutdown waits for it.
+	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), aheadRefreshTimeout)
+	stopOnShutdown := context.AfterFunc(shutdownCtx, cancel)
+	go func() {
+		defer func() {
+			stopOnShutdown()
+			cancel()
+			c.bgRefreshMu.Lock()
+			delete(c.bgRefreshInFlight, providerCfg.ID)
+			c.bgRefreshMu.Unlock()
+			c.bgRefreshes.Done()
+		}()
+		refresh := c.refreshAhead
+		if refresh == nil {
+			refresh = func(ctx context.Context, providerID string) error {
+				return c.cfg.RefreshOAuthToken(ctx, config.ScopeGlobal, providerID)
+			}
+		}
+		if err := refresh(detached, providerCfg.ID); err != nil {
+			slog.Warn("Ahead-of-time OAuth refresh failed; continuing with the current token",
+				"provider", providerCfg.ID, "error", err)
+			return
+		}
+		// Rebuild only when the credential actually changed. A refresh
+		// that found the token just issued leaves it as it was.
+		if live, ok := c.cfg.Config().Providers.Get(providerCfg.ID); ok &&
+			live.OAuthToken != nil && live.OAuthToken.AccessToken == token.AccessToken {
+			return
+		}
+		if err := c.rebuildModels(detached); err != nil {
+			slog.Warn("Failed to rebuild models after ahead-of-time OAuth refresh",
+				"provider", providerCfg.ID, "error", err)
+		}
+	}()
+}
+
+// stopBackgroundRefreshes stops new ahead-of-time OAuth renewals from
+// starting, cancels those that have not reached the provider yet, and
+// waits up to timeout for those whose exchange is in flight. An exchange that
+// has reached the provider has already retired the refresh token it
+// spent, so exiting before its replacement is saved would leave the next
+// start holding a credential the provider has forgotten.
+func (c *coordinator) stopBackgroundRefreshes(timeout time.Duration) {
+	c.bgRefreshMu.Lock()
+	c.bgRefreshClosed = true
+	if c.bgRefreshCancel != nil {
+		c.bgRefreshCancel()
+	}
+	c.bgRefreshMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		c.bgRefreshes.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		slog.Warn("Shutting down with an OAuth refresh still in flight", "waited", timeout)
+	}
 }
 
 // retryAfterUnauthorized attempts to refresh credentials after an auth error
@@ -2079,21 +2298,35 @@ func (c *coordinator) refreshTokenIfExpired(ctx context.Context, providerCfg con
 // refresh token is revoked, and for Bedrock providers whose AWS SSO session
 // has expired, it triggers interactive re-authentication and blocks until the
 // user completes it (or the context is cancelled).
-func (c *coordinator) retryAfterUnauthorized(ctx context.Context, providerCfg config.ProviderConfig) error {
+//
+// rejected is the OAuth token the refused request was sent with, if known.
+func (c *coordinator) retryAfterUnauthorized(ctx context.Context, providerCfg config.ProviderConfig, rejected *oauth.Token) error {
 	switch {
 	case providerCfg.OAuthToken != nil:
 		slog.Debug("Received 401. Refreshing token and retrying", "provider", providerCfg.ID)
-		if err := c.refreshOAuth2Token(ctx, providerCfg); err != nil {
+		if err := c.refreshRejectedOAuth2Token(ctx, providerCfg, rejected); err != nil {
 			// If the refresh token was revoked, trigger interactive
 			// re-auth and wait for the user to complete it.
 			var exchangeErr *oauth.TokenExchangeError
-			if c.notify != nil && errors.As(err, &exchangeErr) && exchangeErr.IsRefreshTokenRevoked() {
-				slog.Info("Refresh token revoked, waiting for re-authentication", "provider", providerCfg.ID)
-				c.notify.Publish(pubsub.CreatedEvent, notify.Notification{
-					Type:       notify.TypeReAuthenticate,
-					ProviderID: providerCfg.ID,
-				})
-				return c.waitForInteractiveReauth(ctx, providerCfg.ID)
+			if errors.As(err, &exchangeErr) && exchangeErr.IsRefreshTokenRevoked() {
+				// A rejected exchange also happens when a peer rotated
+				// the family and its replacement had not reached disk
+				// yet, which is indistinguishable from revocation here.
+				// Look once more before spending the user's attention.
+				if adopted, adoptErr := c.cfg.AdoptPeerRefreshedToken(ctx, config.ScopeGlobal, providerCfg.ID); adoptErr != nil {
+					slog.Warn("Failed to look for a token refreshed by another session",
+						"provider", providerCfg.ID, "error", adoptErr)
+				} else if adopted {
+					return c.rebuildModels(ctx)
+				}
+				if c.notify != nil {
+					slog.Info("Refresh token revoked, waiting for re-authentication", "provider", providerCfg.ID)
+					c.notify.Publish(pubsub.CreatedEvent, notify.Notification{
+						Type:       notify.TypeReAuthenticate,
+						ProviderID: providerCfg.ID,
+					})
+					return c.waitForInteractiveReauth(ctx, providerCfg.ID)
+				}
 			}
 			return err
 		}
@@ -2137,7 +2370,7 @@ func (c *coordinator) waitForInteractiveReauth(ctx context.Context, providerID s
 		return ctx.Err()
 	}
 	// Rebuild models so ModelProvider picks up the fresh credentials.
-	if updateErr := c.UpdateModels(waitCtx); updateErr != nil {
+	if updateErr := c.rebuildModels(waitCtx); updateErr != nil {
 		slog.Error("Failed to update models after re-authentication", "error", updateErr)
 		return updateErr
 	}
@@ -2160,20 +2393,36 @@ func (c *coordinator) makeAuthRefreshCallback(providerCfg config.ProviderConfig)
 		providerCfg.AWSAuthRefresh == "" {
 		return nil
 	}
+	// The callback is built just before the request goes out, so the live
+	// token now is the one a 401 will have refused. Remembering it lets a
+	// burst of refusals renew once instead of once each.
+	var rejected *oauth.Token
+	if live, ok := c.cfg.Config().Providers.Get(providerCfg.ID); ok {
+		rejected = live.OAuthToken
+	}
 	return func(ctx context.Context, _ *fantasy.ProviderError) error {
-		return c.retryAfterUnauthorized(ctx, providerCfg)
+		return c.retryAfterUnauthorized(ctx, providerCfg, rejected)
 	}
 }
 
+// refreshOAuth2Token renews an expired OAuth credential and rebuilds the
+// models so the next request carries it.
 func (c *coordinator) refreshOAuth2Token(ctx context.Context, providerCfg config.ProviderConfig) error {
 	if err := c.cfg.RefreshOAuthToken(ctx, config.ScopeGlobal, providerCfg.ID); err != nil {
+		slog.Error("Failed to refresh expired OAuth token", "provider", providerCfg.ID, "error", err)
+		return err
+	}
+	return c.rebuildModels(ctx)
+}
+
+// refreshRejectedOAuth2Token renews an OAuth credential the provider just
+// refused, unless it was already replaced since, and rebuilds the models.
+func (c *coordinator) refreshRejectedOAuth2Token(ctx context.Context, providerCfg config.ProviderConfig, rejected *oauth.Token) error {
+	if err := c.cfg.RefreshRejectedOAuthToken(ctx, config.ScopeGlobal, providerCfg.ID, rejected); err != nil {
 		slog.Error("Failed to refresh OAuth token after 401 error", "provider", providerCfg.ID, "error", err)
 		return err
 	}
-	if err := c.UpdateModels(ctx); err != nil {
-		return err
-	}
-	return nil
+	return c.rebuildModels(ctx)
 }
 
 func (c *coordinator) refreshApiKeyTemplate(ctx context.Context, providerCfg config.ProviderConfig) error {
@@ -2185,14 +2434,22 @@ func (c *coordinator) refreshApiKeyTemplate(ctx context.Context, providerCfg con
 
 	providerCfg.APIKey = newAPIKey
 	c.cfg.Config().Providers.Set(providerCfg.ID, providerCfg)
-
-	if err := c.UpdateModels(ctx); err != nil {
-		return err
-	}
-	return nil
+	return c.rebuildModels(ctx)
 }
 
-// subAgentParams holds the parameters for running a sub-agent.
+// askToSignInAgain asks the user to sign in again when an OAuth credential
+// is still refused after the refresh-and-retry.
+func (c *coordinator) askToSignInAgain(err error, model Model) {
+	if err == nil || !isUnauthorized(err) || c.notify == nil || !model.OAuth {
+		return
+	}
+	c.notify.Publish(pubsub.CreatedEvent, notify.Notification{
+		Type:       notify.TypeReAuthenticate,
+		ProviderID: model.ModelCfg.Provider,
+	})
+}
+
+// subAgentParams holds the parameters for running a subagent.
 type subAgentParams struct {
 	Agent          SessionAgent
 	SessionID      string
@@ -2200,14 +2457,10 @@ type subAgentParams struct {
 	ToolCallID     string
 	Prompt         string
 	SessionTitle   string
-	// SessionSetup is an optional callback invoked after session creation
-	// but before agent execution, for custom session configuration.
-	SessionSetup func(sessionID string)
-	// AgentName and AgentDescription describe the card of the agent
-	// served for the turn when it runs through the A2A runtime (#392);
-	// empty falls back to a generic sub-agent identity.
-	AgentName        string
-	AgentDescription string
+	// SkipCostRollup leaves billing the parent to the caller. Detached
+	// subagents roll their cost up themselves after every run, including
+	// runs that fail or are stopped part-way.
+	SkipCostRollup bool
 }
 
 // callTopK returns topK for use on fantasy.Call.TopK, suppressing it for
@@ -2221,48 +2474,12 @@ func callTopK(providerCfg config.ProviderConfig, topK *int64) *int64 {
 	return topK
 }
 
-// subAgentTurn is one prepared sub-agent invocation (#392): the session
-// it runs against and the call template its turn runs with, with the
-// model and provider shaping already resolved. SessionID, Prompt and
-// RunID are per execution path — set directly for the in-process
-// runner, by the A2A executor from the binding and the served task for
-// a turn that runs through the runtime.
-type subAgentTurn struct {
-	sessionID string
-	call      SessionAgentCall
-	provider  string
-}
-
-// prepareSubAgent does the session and call shaping every sub-agent
-// execution path shares (#392): wait for the agent's setup, create its
-// task session, run the caller's setup hook, and resolve the model and
-// provider options the turn runs with.
-func (c *coordinator) prepareSubAgent(ctx context.Context, params subAgentParams) (*subAgentTurn, error) {
-	// A sub-agent built by buildAgent is handed to its tool before its
-	// system prompt and tool list land, so wait for its own setup here.
-	// Previously the only wait was coordinator.run's, which covered whichever
-	// builds happened to be registered when a run started — so a sub-agent
-	// could take a turn with an empty prompt, and a sub-agent build error
-	// surfaced on an unrelated later run instead of on the call that needed
-	// it.
-	if err := params.Agent.WaitReady(); err != nil {
-		return nil, fmt.Errorf("sub-agent setup failed: %w", err)
-	}
-
-	// Create sub-session
-	agentToolSessionID := c.sessions.CreateAgentToolSessionID(params.AgentMessageID, params.ToolCallID)
-	session, err := c.sessions.CreateTaskSession(ctx, agentToolSessionID, params.SessionID, params.SessionTitle)
-	if err != nil {
-		return nil, fmt.Errorf("create session: %w", err)
-	}
-
-	// Call session setup function if provided
-	if params.SessionSetup != nil {
-		params.SessionSetup(session.ID)
-	}
-
-	// Get model configuration
-	model := params.Agent.Model()
+// subAgentCall assembles the call a subagent turn runs under: the model
+// settings for the subagent's own model, not the parent's. Both the initial
+// task and any message sent to a running subagent go through it, so a
+// mid-flight message cannot start a turn with an unconfigured model.
+func (c *coordinator) subAgentCall(agent SessionAgent, sessionID, prompt string) (SessionAgentCall, error) {
+	model := agent.Model()
 	maxTokens := model.CatwalkCfg.DefaultMaxTokens
 	if model.ModelCfg.MaxTokens != 0 {
 		maxTokens = model.ModelCfg.MaxTokens
@@ -2270,263 +2487,113 @@ func (c *coordinator) prepareSubAgent(ctx context.Context, params subAgentParams
 
 	providerCfg, ok := c.cfg.Config().Providers.Get(model.ModelCfg.Provider)
 	if !ok {
-		return nil, errModelProviderNotConfigured
+		return SessionAgentCall{}, errModelProviderNotConfigured
 	}
 
-	return &subAgentTurn{
-		sessionID: session.ID,
-		provider:  model.ModelCfg.Provider,
-		call: SessionAgentCall{
-			// Inherit the parent turn's UI width hint: the sub-agent's
-			// PrepareStep stamps call.ContentWidth over the tool-call
-			// context unconditionally, so leaving this zero would clobber
-			// the value the parent already carries.
-			ContentWidth:     tools.GetContentWidthFromContext(ctx),
-			MaxOutputTokens:  maxTokens,
-			ProviderOptions:  getProviderOptions(model, providerCfg),
-			Temperature:      model.ModelCfg.Temperature,
-			TopP:             model.ModelCfg.TopP,
-			TopK:             callTopK(providerCfg, model.ModelCfg.TopK),
-			FrequencyPenalty: model.ModelCfg.FrequencyPenalty,
-			PresencePenalty:  model.ModelCfg.PresencePenalty,
-			NonInteractive:   true,
-			OnAuthRefresh:    c.makeAuthRefreshCallback(providerCfg),
-		},
+	opts := getProviderOptions(model, providerCfg)
+	injectOpenrouterSessionID(opts, sessionID)
+
+	return SessionAgentCall{
+		SessionID:        sessionID,
+		Prompt:           prompt,
+		Model:            model,
+		MaxOutputTokens:  maxTokens,
+		ProviderOptions:  opts,
+		Temperature:      model.ModelCfg.Temperature,
+		TopP:             model.ModelCfg.TopP,
+		TopK:             callTopK(providerCfg, model.ModelCfg.TopK),
+		FrequencyPenalty: model.ModelCfg.FrequencyPenalty,
+		PresencePenalty:  model.ModelCfg.PresencePenalty,
+		NonInteractive:   true,
+		OnAuthRefresh:    c.makeAuthRefreshCallback(providerCfg),
 	}, nil
 }
 
-// runSubAgent runs a sub-agent in-process and handles session management
-// and cost accumulation. It creates a sub-session, runs the agent with the
-// given prompt, and propagates the cost to the parent session.
-//
-// This is the transitional direct path (#392): the agent-tool entry point
-// still runs here; every entry point that has switched serves its turn on
-// the A2A host instead (runSubAgentOverA2A), and this path is deleted
-// once the last one moves.
+// runSubAgent runs a subagent and handles session management and cost accumulation.
+// It creates a sub-session, runs the agent with the given prompt, and propagates
+// the cost to the parent session.
 func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (fantasy.ToolResponse, error) {
-	turn, err := c.prepareSubAgent(ctx, params)
+	// Create sub-session
+	agentToolSessionID := c.sessions.CreateAgentToolSessionID(params.AgentMessageID, params.ToolCallID)
+	session, err := c.sessions.CreateTaskSession(ctx, agentToolSessionID, params.SessionID, params.SessionTitle)
+	if err != nil {
+		return fantasy.ToolResponse{}, fmt.Errorf("create session: %w", err)
+	}
+
+	// A subagent works on its parent's behalf, so it inherits the parent's
+	// automatic approval. crush run approves its own session that way, and
+	// nobody would be there to answer the subagent's prompts otherwise.
+	c.permissions.InheritAutoApproval(params.SessionID, session.ID)
+
+	call, err := c.subAgentCall(params.Agent, session.ID, params.Prompt)
 	if err != nil {
 		return fantasy.ToolResponse{}, err
 	}
-	call := turn.call
-	call.SessionID = turn.sessionID
-	call.Prompt = params.Prompt
-	result, err := params.Agent.Run(ctx, call)
-	return c.finishSubAgent(ctx, turn, params.SessionID, subAgentOutput(result), err)
-}
 
-// finishSubAgent maps a finished sub-agent turn onto the tool response
-// its tool call expects (#392): a provider failure becomes an error
-// response carrying the reason, the child session's cost is propagated
-// to the parent on a best-effort basis, and empty output is its own
-// error response. Shared by every execution path, so the visible
-// contract cannot drift between them.
-func (c *coordinator) finishSubAgent(ctx context.Context, turn *subAgentTurn, parentSessionID, output string, runErr error) (fantasy.ToolResponse, error) {
-	// Notify only if still unauthorized after retry. AWS SSO is handled
-	// transparently inside OnAuthRefresh, so it needs no post-run notice.
-	if runErr != nil && isUnauthorized(runErr) && c.notify != nil && turn.provider == hyper.Name {
-		c.notify.Publish(pubsub.CreatedEvent, notify.Notification{
-			Type:       notify.TypeReAuthenticate,
-			ProviderID: turn.provider,
-		})
-	}
-	if runErr != nil {
-		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to generate response: %s", runErr)), nil
+	done := c.trackSubSession(session.ID)
+	result, err := params.Agent.Run(ctx, call)
+	done()
+	c.askToSignInAgain(err, call.Model)
+	if err != nil {
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to generate response: %s", err)), nil
 	}
 
 	// Update parent session cost on a best-effort basis. A failure here must
-	// not discard the sub-agent output that was already produced.
-	if err := c.updateParentSessionCost(ctx, turn.sessionID, parentSessionID); err != nil {
-		slog.Warn(
-			"Failed to update parent session cost",
-			"child_session", turn.sessionID,
-			"parent_session", parentSessionID,
-			"error", err,
-		)
+	// not discard the subagent output that was already produced.
+	if !params.SkipCostRollup {
+		if err := c.updateParentSessionCost(ctx, session.ID, params.SessionID); err != nil {
+			slog.Warn(
+				"Failed to update parent session cost",
+				"child_session", session.ID,
+				"parent_session", params.SessionID,
+				"error", err,
+			)
+		}
 	}
 
-	if output == "" {
-		return fantasy.NewTextErrorResponse("Sub-agent completed but produced no text output."), nil
-	}
-	return fantasy.NewTextResponse(output), nil
+	return subAgentResponse(result), nil
 }
 
-// runSubAgentOverA2A runs a sub-agent turn through the A2A runtime
-// (#392): the agent is served on the process host for the turn's
-// lifetime — one card, one context (the sub-agent's task session, per
-// #350), one task — and the coordinator drives it with the A2A client,
-// consuming the stream to its terminal state. There is no direct-run
-// fallback: a coordinator with no host fails the turn. Transcripts stay
-// in the session store; only execution moves to the runtime.
-func (c *coordinator) runSubAgentOverA2A(ctx context.Context, params subAgentParams) (fantasy.ToolResponse, error) {
-	turn, err := c.prepareSubAgent(ctx, params)
-	if err != nil {
-		return fantasy.ToolResponse{}, err
-	}
+const (
+	subAgentNoOutput  = "Subagent completed but produced no text output."
+	subAgentRefused   = "Subagent stopped early: the provider's safety classifier refused its response, so it never finished the task. The same task on the same model will likely be refused again; rephrase it or dispatch a new subagent on a different model."
+	subAgentTruncated = "Subagent stopped early: it ran out of output tokens mid-response, so it never finished the task. Ask it to continue in smaller steps."
+)
 
-	host := c.a2aHost()
-	if host == nil {
-		return c.finishSubAgent(ctx, turn, params.SessionID, "", errors.New("sub-agent unavailable: no A2A host is wired"))
-	}
-
-	// Serve the turn: the agent answers at its own route for exactly the
-	// turn's lifetime, its context bound to the task session. Diff, todos
-	// and usage stay unset — a sub-agent turn produces text, not a
-	// workspace artifact, and carries no workspace toolchain.
-	endpoint, card, stop, err := host.StartDispatchServer(ctx, DispatchServerParams{
-		DispatchID:  subAgentRouteID(turn.sessionID),
-		SessionID:   turn.sessionID,
-		Runner:      params.Agent,
-		Name:        params.AgentName,
-		Description: params.AgentDescription,
-		Call:        turn.call,
-	})
-	if err != nil {
-		return c.finishSubAgent(ctx, turn, params.SessionID, "", fmt.Errorf("serve sub-agent: %w", err))
-	}
-	defer stop()
-
-	if TraceparentFromContext(ctx) == "" {
-		if tp, terr := NewTraceparent(); terr == nil {
-			ctx = WithTraceparent(ctx, tp)
-		}
-	}
-	traceID := TraceIDFromTraceparent(TraceparentFromContext(ctx))
-	slog.Debug("Sub-agent A2A turn starting", "session_id", turn.sessionID, "parent_session_id", params.SessionID, "context_id", turn.sessionID, "trace_id", traceID)
-
-	// The context is the task session (#350): the served executor resolves
-	// it to this turn's runner and session, and each turn is a fresh task.
-	var taskID string
-	outcome, err := host.StreamDispatch(ctx, DispatchTransportParams{
-		Endpoint:  endpoint,
-		Card:      card,
-		Prompt:    params.Prompt,
-		ContextID: turn.sessionID,
-		OnTask: func(id string) {
-			taskID = id
-			slog.Debug("Sub-agent A2A task started", "session_id", turn.sessionID, "task_id", id, "trace_id", traceID)
-		},
-	})
-	if err != nil {
-		outcome = c.recoverSubAgentOutcome(ctx, host, params, turn.sessionID, endpoint, card, taskID, err)
-	}
-	output, runErr := subAgentOutcomeFromTransport(outcome)
-	return c.finishSubAgent(ctx, turn, params.SessionID, output, runErr)
-}
-
-// recoverSubAgentOutcome ends a sub-agent turn whose stream broke before
-// a terminal state (#392). The served run is orphaned — the executor
-// runs its turn on a detached context — so the parent's cancel must
-// reach it through tasks/cancel (#348's protocol path), never by going
-// out of scope. The canceled-or-failed task is then read back so the
-// caller maps the run's real terminal state; if even that fails, the
-// stream error stands as a failure.
-func (c *coordinator) recoverSubAgentOutcome(ctx context.Context, host DispatchHost, params subAgentParams, runSessionID string, endpoint string, card any, taskID string, streamErr error) DispatchTransportOutcome {
-	slog.Warn("Sub-agent A2A stream failed; recovering the served run", "session_id", runSessionID, "parent_session_id", params.SessionID, "task_id", taskID, "error", streamErr)
-
-	if taskID != "" {
-		recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if canceler, ok := host.(DispatchCanceler); ok {
-			if cerr := canceler.CancelDispatch(recoverCtx, DispatchCancelParams{
-				Endpoint: endpoint,
-				Card:     card,
-				TaskID:   taskID,
-				Reason:   "parent turn canceled",
-			}); cerr != nil {
-				// The protocol cancel is best-effort here; the direct
-				// cancel covers a host that cannot deliver it. The run
-				// lives on its task session, so the cancel names that.
-				slog.Warn("Sub-agent tasks/cancel failed; canceling the runner directly", "session_id", runSessionID, "task_id", taskID, "error", cerr)
-				params.Agent.Cancel(runSessionID)
-			}
-			if st, gerr := waitSubAgentTerminal(recoverCtx, host, endpoint, card, taskID); gerr == nil {
-				return DispatchTransportOutcome{Status: st.Status, Text: st.Text}
-			}
-		} else {
-			// No canceler on the seam (a bare test fake): the direct
-			// cancel is the only way the run ends.
-			params.Agent.Cancel(runSessionID)
-		}
-	} else {
-		// The stream died before any task was named: the direct cancel
-		// is a no-op if the run never started, and reaches it if it did.
-		params.Agent.Cancel(runSessionID)
-	}
-	return DispatchTransportOutcome{Status: transportStatusFailed, Text: streamErr.Error()}
-}
-
-// waitSubAgentTerminal polls tasks/get until the task leaves working
-// state or the context ends (#392): tasks/cancel is asynchronous — the
-// SDK resolves it when the run actually ends — so the terminal state
-// lands a beat after the cancel is accepted.
-func waitSubAgentTerminal(ctx context.Context, host DispatchHost, endpoint string, card any, taskID string) (DispatchTaskStatus, error) {
-	getter, ok := host.(interface {
-		GetDispatchTask(ctx context.Context, params GetDispatchTaskParams) (DispatchTaskStatus, error)
-	})
-	if !ok {
-		return DispatchTaskStatus{}, errors.New("host does not expose tasks/get")
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		st, err := getter.GetDispatchTask(ctx, GetDispatchTaskParams{Endpoint: endpoint, Card: card, TaskID: taskID})
-		if err == nil && st.Status != "" && st.Status != "working" {
-			return st, nil
-		}
-		if ctx.Err() != nil || time.Now().After(deadline) {
-			return st, errors.New("timed out waiting for the sub-agent task to end")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
-// subAgentOutcomeFromTransport maps a served sub-agent turn's terminal
-// outcome onto the (output, error) the shared finish expects (#392):
-// completed carries the terminal status message as the turn's output;
-// every other terminal state is a run error whose text is the served
-// side's reason.
-func subAgentOutcomeFromTransport(outcome DispatchTransportOutcome) (string, error) {
-	switch outcome.Status {
-	case transportStatusCompleted:
-		return outcome.Text, nil
-	case transportStatusCanceled:
-		if outcome.Text == "" {
-			return "", errors.New("sub-agent run was canceled")
-		}
-		return "", fmt.Errorf("sub-agent run was canceled: %s", outcome.Text)
-	case transportStatusFailed:
-		if outcome.Text == "" {
-			return "", errors.New("sub-agent run failed")
-		}
-		return "", errors.New(outcome.Text)
-	case "":
-		return "", errors.New("sub-agent run ended without a terminal state")
-	default:
-		if outcome.Text == "" {
-			return "", fmt.Errorf("sub-agent run ended with status %q", outcome.Status)
-		}
-		return "", fmt.Errorf("%s: %s", outcome.Status, outcome.Text)
-	}
-}
-
-// subAgentRouteID is the route a sub-agent turn is served under
-// (#392): unique per turn's task session, namespaced away from dispatch
-// entry ids.
-func subAgentRouteID(sessionID string) string {
-	return "agent-" + sessionID
-}
-
-func subAgentOutput(result *fantasy.AgentResult) string {
+// subAgentResponse turns a finished subagent run into the parent's tool
+// result. The run's last step decides: fantasy falls back to an earlier
+// step's text when the last one has none, which after a cut-short step is
+// narration, not a report.
+func subAgentResponse(result *fantasy.AgentResult) fantasy.ToolResponse {
 	if result == nil {
-		return ""
+		return fantasy.NewTextErrorResponse(subAgentNoOutput)
 	}
-	return result.Response.Content.Text()
+	var last fantasy.StepResult
+	if n := len(result.Steps); n > 0 {
+		last = result.Steps[n-1]
+	}
+	switch last.FinishReason {
+	case fantasy.FinishReasonContentFilter:
+		return fantasy.NewTextErrorResponse(withLastWords(subAgentRefused, last))
+	case fantasy.FinishReasonLength:
+		return fantasy.NewTextErrorResponse(withLastWords(subAgentTruncated, last))
+	}
+	if output := result.Response.Content.Text(); output != "" {
+		return fantasy.NewTextResponse(output)
+	}
+	return fantasy.NewTextErrorResponse(subAgentNoOutput)
 }
 
-// updateParentSessionCost accumulates the cost from a child session to its
-// parent session. The parent row is read only to confirm it exists. The
-// cost is applied with a single atomic increment, so the parent's own
-// full-row saves during its turn cannot race the write (#389).
+// withLastWords appends whatever text the cut-short step did produce.
+func withLastWords(reason string, step fantasy.StepResult) string {
+	text := strings.TrimSpace(step.Content.Text())
+	if text == "" {
+		return reason
+	}
+	return reason + "\n\nIts last output before stopping:\n\n" + text
+}
+
+// updateParentSessionCost accumulates the cost from a child session to its parent session.
 func (c *coordinator) updateParentSessionCost(ctx context.Context, childSessionID, parentSessionID string) error {
 	childSession, err := c.sessions.Get(ctx, childSessionID)
 	if err != nil {
@@ -2537,6 +2604,8 @@ func (c *coordinator) updateParentSessionCost(ctx context.Context, childSessionI
 		return fmt.Errorf("get parent session: %w", err)
 	}
 
+	// The increment is atomic so concurrent children rolling up into one
+	// parent sum exactly (#364); a full-row save would lose updates.
 	if err := c.sessions.AddCost(ctx, parentSessionID, childSession.Cost); err != nil {
 		return fmt.Errorf("add cost to parent session: %w", err)
 	}
@@ -2552,7 +2621,7 @@ func (c *coordinator) updateParentSessionCost(ctx context.Context, childSessionI
 // NOT publish to the package-level broker — there are no subscribers in
 // that case, so doing so would be misleading without delivering the
 // snapshot anywhere useful.
-func discoverSkills(cfg *config.ConfigStore) (allSkills, activeSkills []*skills.Skill) {
+func discoverSkills(cfg *config.ConfigStore) *skills.Manager {
 	opts := cfg.Config().Options
 	var paths, disabled []string
 	if opts != nil {
@@ -2563,14 +2632,14 @@ func discoverSkills(cfg *config.ConfigStore) (allSkills, activeSkills []*skills.
 	if r := cfg.Resolver(); r != nil {
 		resolver = r.ResolveValue
 	}
-	allSkills, activeSkills, states := skills.DiscoverFromConfig(skills.DiscoveryConfig{
+	mgr := skills.NewManagerFromConfig(skills.DiscoveryConfig{
 		SkillsPaths:    paths,
 		DisabledSkills: disabled,
 		WorkingDir:     cfg.WorkingDir(),
 		Resolver:       resolver,
-	})
-	logDiscoveryStats(states, paths, allSkills, activeSkills, disabled)
-	return allSkills, activeSkills
+	}, config.ProjectBoundary(cfg.WorkingDir()))
+	logDiscoveryStats(mgr.States(), paths, mgr.AllSkills(), mgr.ActiveSkills(), disabled)
+	return mgr
 }
 
 // logTurnSkillUsage emits a per-turn diagnostic line showing which skills

@@ -13,7 +13,7 @@ import (
 
 // promptWorkspace resolves MCP prompts to a canned body.
 type promptWorkspace struct {
-	slashCommandWorkspace
+	*slashCommandWorkspace
 	body     string
 	err      error
 	gotArgs  map[string]string
@@ -53,7 +53,7 @@ func runPromptCmd(t *testing.T, m *UI, cmd tea.Cmd) {
 func TestAttachMCPPromptWithoutArguments(t *testing.T) {
 	t.Parallel()
 
-	ws := &promptWorkspace{body: "Resolved prompt body, potentially very long."}
+	ws := &promptWorkspace{slashCommandWorkspace: &slashCommandWorkspace{}, body: "Resolved prompt body, potentially very long."}
 	ws.ready = true
 	m := newCompletionBackspaceUIWith(ws)
 	m.textarea.SetValue("please /")
@@ -82,7 +82,7 @@ func TestAttachMCPPromptWithoutArguments(t *testing.T) {
 func TestAttachMCPPromptWithArguments(t *testing.T) {
 	t.Parallel()
 
-	ws := &promptWorkspace{body: "body"}
+	ws := &promptWorkspace{slashCommandWorkspace: &slashCommandWorkspace{}, body: "body"}
 	ws.ready = true
 	m := newCompletionBackspaceUIWith(ws)
 	m.textarea.SetValue("do /")
@@ -113,7 +113,7 @@ func TestAttachMCPPromptWithArguments(t *testing.T) {
 func TestAtomicBackspaceRemovesPromptChip(t *testing.T) {
 	t.Parallel()
 
-	ws := &promptWorkspace{body: "body"}
+	ws := &promptWorkspace{slashCommandWorkspace: &slashCommandWorkspace{}, body: "body"}
 	ws.ready = true
 	m := newCompletionBackspaceUIWith(ws)
 	m.textarea.SetValue("do /")
@@ -139,7 +139,7 @@ func TestAtomicBackspaceRemovesPromptChip(t *testing.T) {
 func TestAttachMCPPromptDropsBlankArguments(t *testing.T) {
 	t.Parallel()
 
-	ws := &promptWorkspace{body: "body"}
+	ws := &promptWorkspace{slashCommandWorkspace: &slashCommandWorkspace{}, body: "body"}
 	ws.ready = true
 	m := newCompletionBackspaceUIWith(ws)
 	m.textarea.SetValue("go /")
@@ -165,7 +165,7 @@ func TestAttachMCPPromptDropsBlankArguments(t *testing.T) {
 func TestAttachMCPPromptKeepsValuesOutOfTheToken(t *testing.T) {
 	t.Parallel()
 
-	ws := &promptWorkspace{body: "body"}
+	ws := &promptWorkspace{slashCommandWorkspace: &slashCommandWorkspace{}, body: "body"}
 	ws.ready = true
 	m := newCompletionBackspaceUIWith(ws)
 	m.textarea.SetValue("go /")
@@ -187,7 +187,7 @@ func TestAttachMCPPromptKeepsValuesOutOfTheToken(t *testing.T) {
 func TestAttachMCPPromptRollsBackOnResolveFailure(t *testing.T) {
 	t.Parallel()
 
-	ws := &promptWorkspace{err: errors.New("server unavailable")}
+	ws := &promptWorkspace{slashCommandWorkspace: &slashCommandWorkspace{}, err: errors.New("server unavailable")}
 	ws.ready = true
 	m := newCompletionBackspaceUIWith(ws)
 	m.textarea.SetValue("please /")
@@ -232,7 +232,7 @@ func TestAttachMCPPromptRollsBackOnResolveFailure(t *testing.T) {
 func TestAttachMCPPromptTwiceTracksEachInsertion(t *testing.T) {
 	t.Parallel()
 
-	ws := &promptWorkspace{body: "body"}
+	ws := &promptWorkspace{slashCommandWorkspace: &slashCommandWorkspace{}, body: "body"}
 	ws.ready = true
 	m := newCompletionBackspaceUIWith(ws)
 	m.textarea.SetValue("do /")

@@ -112,7 +112,7 @@ func (f *gatedDispatchAgent) Cancel(sessionID string) {
 
 // IsSessionBusy reports the session not busy, so the coordinator's
 // bounded post-cancel wait ends immediately in tests.
-func (f *gatedDispatchAgent) IsSessionBusy(sessionID string) bool { return false }
+func (f *gatedDispatchAgent) HasPendingWork(sessionID string) bool { return false }
 
 // cancels returns a copy of the session ids Cancel recorded.
 func (f *gatedDispatchAgent) cancels() []string {
@@ -122,8 +122,6 @@ func (f *gatedDispatchAgent) cancels() []string {
 }
 
 func (f *gatedDispatchAgent) Model() Model { return f.model }
-
-func (f *gatedDispatchAgent) WaitReady() error { return nil }
 
 func (f *gatedDispatchAgent) injected() []SessionAgentCall {
 	f.mu.Lock()
@@ -138,10 +136,10 @@ func newInjectionEnv(t *testing.T, agent *gatedDispatchAgent) (*coordinator, fak
 	t.Helper()
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	reapDispatchRuns(t, c, agent.release)
-	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error) {
-		return &dispatchedAgent{
+	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
+		return &dispatchAgent{
 			agent:       agent,
 			model:       agent.model,
 			providerCfg: config.ProviderConfig{ID: "test-provider"},
@@ -601,7 +599,7 @@ func (f *refusingDispatchAgent) EnqueueWhenBusy(call SessionAgentCall) bool {
 
 // IsSessionBusy reports the run's busy state, so the coordinator's
 // post-cancel wait and the tests' busy assertions see the model.
-func (f *refusingDispatchAgent) IsSessionBusy(string) bool {
+func (f *refusingDispatchAgent) HasPendingWork(string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.busy
@@ -616,8 +614,7 @@ func (f *refusingDispatchAgent) Cancel(sessionID string) {
 	f.cancelOnce.Do(func() { close(f.cancelCh) })
 }
 
-func (f *refusingDispatchAgent) Model() Model     { return f.model }
-func (f *refusingDispatchAgent) WaitReady() error { return nil }
+func (f *refusingDispatchAgent) Model() Model { return f.model }
 
 // waitRunning blocks until the dispatched run has entered Run, which is
 // after runDispatch registered the injection target.
@@ -672,10 +669,10 @@ func newRefusingInjectionEnv(t *testing.T, agent *refusingDispatchAgent) (*coord
 	t.Helper()
 	env := testEnv(t)
 	initGitRepo(t, env.workingDir)
-	c := newDispatchTestCoordinator(t, env)
+	c := newDispatchCoordinator(t, env)
 	reapDispatchRuns(t, c, agent.releaseAll)
-	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchedAgent, error) {
-		return &dispatchedAgent{
+	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
+		return &dispatchAgent{
 			agent:       agent,
 			model:       agent.model,
 			providerCfg: config.ProviderConfig{ID: "test-provider"},
@@ -735,7 +732,7 @@ func TestDeliverAgentMessageStartupWindow(t *testing.T) {
 	agent.waitRunning(t)
 	// Run is entered but has not passed startGate: the injection target
 	// is registered, yet the session is not busy.
-	require.False(t, agent.IsSessionBusy(handle.SessionID), "the run is parked before it is busy")
+	require.False(t, agent.HasPendingWork(handle.SessionID), "the run is parked before it is busy")
 
 	// deliver pins the #426 invariant at every step: DeliverAgentMessage
 	// returns nil if and only if the message was queued (and exactly one
@@ -763,7 +760,7 @@ func TestDeliverAgentMessageStartupWindow(t *testing.T) {
 	// active run.
 	agent.releaseStart()
 	agent.waitBusy(t)
-	require.True(t, agent.IsSessionBusy(handle.SessionID), "the run is busy after startGate")
+	require.True(t, agent.HasPendingWork(handle.SessionID), "the run is busy after startGate")
 
 	// Now busy: accepted, queued exactly once.
 	require.NoError(t, deliver("on-time steer"))

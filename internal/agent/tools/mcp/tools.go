@@ -12,6 +12,7 @@ import (
 
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/csync"
+	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -121,40 +122,41 @@ func RunTool(ctx context.Context, cfg *config.ConfigStore, name, toolName string
 		return ToolResult{}, err
 	}
 
+	tr := toolResultFromCall(result)
+	// The cap bounds what a server may place in the conversation, so it is
+	// applied here rather than inside the fold: translating a reply's content
+	// blocks stays a pure function, and only this path knows the data
+	// directory that oversized text spills to.
+	tr.Content = capResult(tr.Content, cfg.Config().Options.DataDirectory)
+	return tr, nil
+}
+
+// toolResultFromCall folds the content blocks of an MCP reply into the one
+// result Crush carries, keeping at most one image and one audio payload.
+func toolResultFromCall(result *mcp.CallToolResult) ToolResult {
 	if len(result.Content) == 0 {
-		return ToolResult{Type: "text", Content: ""}, nil
+		return ToolResult{Type: "text", Content: ""}
 	}
 
-	return extractToolResult(result), nil
+	return extractToolResult(result)
 }
 
 // extractToolResult partitions a CallToolResult's content into model-facing
-// text, binary media, and UI-only A2UI surfaces — the extraction half of
-// RunTool, split out so tests can drive it through a live in-memory server.
+// text, binary media, and UI-only A2UI surfaces.
 func extractToolResult(result *mcp.CallToolResult) ToolResult {
 	var textParts []string
 	var surfaces []A2UISurface
-	var imageData []byte
-	var imageMimeType string
-	var audioData []byte
-	var audioMimeType string
-
+	var image, audio mediaPayload
 	for _, v := range result.Content {
 		switch content := v.(type) {
 		case *mcp.TextContent:
 			textParts = append(textParts, content.Text)
 		case *mcp.ImageContent:
-			if imageData == nil {
-				imageData = content.Data
-				imageMimeType = content.MIMEType
-			}
+			image.offer(content.Data, content.MIMEType)
 		case *mcp.AudioContent:
-			if audioData == nil {
-				audioData = content.Data
-				audioMimeType = content.MIMEType
-			}
+			audio.offer(content.Data, content.MIMEType)
 		case *mcp.EmbeddedResource:
-			// A2UI surfaces arrive as embedded resources — pull them
+			// A2UI surfaces arrive as embedded resources: pull them
 			// aside for the UI instead of stringifying them into the
 			// model-facing text.
 			if content.Resource != nil && IsA2UIMIMEType(content.Resource.MIMEType) {
@@ -178,45 +180,25 @@ func extractToolResult(result *mcp.CallToolResult) ToolResult {
 			textParts = append(textParts, fmt.Sprintf("%v", v))
 		}
 	}
-
 	textContent := strings.Join(textParts, "\n")
 
-	// We need to make sure the data is base64
-	// when using something like docker + playwright the data was not returned correctly.
-	if imageData != nil {
-		return ToolResult{
-			Type:      "image",
-			Content:   textContent,
-			Data:      ensureRawBytes(imageData),
-			MediaType: imageMimeType,
-			Surfaces:  surfaces,
-		}
-	}
-
-	if audioData != nil {
-		return ToolResult{
-			Type:      "media",
-			Content:   textContent,
-			Data:      ensureRawBytes(audioData),
-			MediaType: audioMimeType,
-			Surfaces:  surfaces,
-		}
-	}
-
-	return ToolResult{
-		Type:     "text",
-		Content:  textContent,
-		Surfaces: surfaces,
+	switch {
+	case image.seen && (len(image.data) > 0 || !audio.seen):
+		return ToolResult{Type: "image", Content: textContent, Data: image.data, MediaType: image.mimeType, Surfaces: surfaces}
+	case audio.seen:
+		return ToolResult{Type: "media", Content: textContent, Data: audio.data, MediaType: audio.mimeType, Surfaces: surfaces}
+	default:
+		return ToolResult{Type: "text", Content: textContent, Surfaces: surfaces}
 	}
 }
 
 // a2uiAudience resolves an A2UI embedded resource's audience annotations
 // into the spec's verbalization contract:
 //
-//	audience (empty)      → render for the user, visible to the model
-//	["user"]              → render for the user, hidden from the model
-//	["assistant"]         → visible to the model, NOT rendered
-//	["user","assistant"]  → both
+//	audience (empty)      -> render for the user, visible to the model
+//	["user"]              -> render for the user, hidden from the model
+//	["assistant"]         -> visible to the model, NOT rendered
+//	["user","assistant"]  -> both
 //
 // It returns (renderForUser, assistantVisible).
 func a2uiAudience(annotations *mcp.Annotations) (bool, bool) {
@@ -226,6 +208,21 @@ func a2uiAudience(annotations *mcp.Annotations) (bool, bool) {
 	forUser := slices.Contains(annotations.Audience, mcp.Role("user"))
 	forAssistant := slices.Contains(annotations.Audience, mcp.Role("assistant"))
 	return forUser, forAssistant
+}
+
+// mediaPayload keeps the first non-empty payload offered, or the first one
+// if they are all empty, decoded to raw bytes.
+type mediaPayload struct {
+	data     []byte
+	mimeType string
+	seen     bool
+}
+
+func (m *mediaPayload) offer(data []byte, mimeType string) {
+	if m.seen && len(m.data) > 0 {
+		return
+	}
+	*m = mediaPayload{data: ensureRawBytes(data), mimeType: mimeType, seen: true}
 }
 
 // RefreshTools gets the updated list of tools from the MCP and updates the
@@ -372,4 +369,19 @@ func decodeBase64(data []byte) ([]byte, bool) {
 		return decoded, true
 	}
 	return nil, false
+}
+
+// capResult bounds the text a server is allowed to place in the conversation.
+//
+// MCP servers are third-party, and nothing about their output size is ours to
+// assume: one result can be hundreds of kilobytes, and because tool results are
+// never rewritten it then rides along in every later request. The full text is
+// spilled into the data directory with a pointer left in its place, which is
+// the same bargain command output already strikes, so the data is deferred
+// rather than destroyed.
+func capResult(text, spillDir string) string {
+	if text == "" {
+		return text
+	}
+	return shell.TruncateForPersist(text, spillDir)
 }

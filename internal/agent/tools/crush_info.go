@@ -12,6 +12,7 @@ import (
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/lsp"
+	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/semantic"
 	"github.com/charmbracelet/crush/internal/skills"
 )
@@ -210,28 +211,6 @@ func writeLSP(b *strings.Builder, lspManager *lsp.Manager, cfg *config.ConfigSto
 	}
 }
 
-// writeSemanticIndex reports semantic-search state alongside LSP and MCP:
-// the configured embedding model, and how many chunks the index holds.
-// It prints nothing when semantic search is not configured.
-func writeSemanticIndex(b *strings.Builder, cfg *config.ConfigStore, store *semantic.Store) {
-	e, ok := cfg.Config().ResolvedEmbeddings()
-	if !ok {
-		return
-	}
-	b.WriteString("[semantic_index]\n")
-	fmt.Fprintf(b, "model = %s (dim %d)\n", e.Model, e.Dimension)
-	if store == nil {
-		b.WriteString("store = unavailable (initialisation failed)\n")
-	} else {
-		if count, err := store.ChunkCount(context.Background()); err == nil {
-			fmt.Fprintf(b, "chunks = %d\n", count)
-		} else {
-			fmt.Fprintf(b, "chunks = unknown (%v)\n", err)
-		}
-	}
-	b.WriteString("\n")
-}
-
 func writeMCP(b *strings.Builder, states map[string]mcp.ClientInfo, cfg *config.ConfigStore) {
 	// Write runtime MCP states
 	if len(states) > 0 {
@@ -376,18 +355,24 @@ func writePermissions(b *strings.Builder, cfg *config.ConfigStore) {
 	c := cfg.Config()
 	overrides := cfg.Overrides()
 
-	if c.Permissions == nil {
-		if !overrides.SkipPermissionRequests {
-			return
-		}
-	} else if !overrides.SkipPermissionRequests && len(c.Permissions.AllowedTools) == 0 {
+	hasAllowedTools := c.Permissions != nil && len(c.Permissions.AllowedTools) > 0
+	isNonNormalMode := overrides.PermissionMode == permission.PermissionModeYolo ||
+		overrides.PermissionMode == permission.PermissionModeSysadmin
+
+	if !isNonNormalMode && !hasAllowedTools {
 		return
 	}
+
 	b.WriteString("[permissions]\n")
-	if overrides.SkipPermissionRequests {
+	switch overrides.PermissionMode {
+	case permission.PermissionModeSysadmin:
+		b.WriteString("mode = sysadmin\n")
+	case permission.PermissionModeYolo:
 		b.WriteString("mode = yolo\n")
+	default:
+		b.WriteString("mode = normal\n")
 	}
-	if c.Permissions != nil && len(c.Permissions.AllowedTools) > 0 {
+	if hasAllowedTools {
 		sorted := slices.Clone(c.Permissions.AllowedTools)
 		slices.Sort(sorted)
 		fmt.Fprintf(b, "allowed_tools = %s\n", strings.Join(sorted, ", "))
@@ -526,4 +511,26 @@ func lspStateString(state lsp.ServerState) string {
 	default:
 		return "unknown"
 	}
+}
+
+// writeSemanticIndex reports semantic-search state alongside LSP and MCP:
+// the configured embedding model, and how many chunks the index holds.
+// It prints nothing when semantic search is not configured.
+func writeSemanticIndex(b *strings.Builder, cfg *config.ConfigStore, store *semantic.Store) {
+	e, ok := cfg.Config().ResolvedEmbeddings()
+	if !ok {
+		return
+	}
+	b.WriteString("[semantic_index]\n")
+	fmt.Fprintf(b, "model = %s (dim %d)\n", e.Model, e.Dimension)
+	if store == nil {
+		b.WriteString("store = unavailable (initialisation failed)\n")
+	} else {
+		if count, err := store.ChunkCount(context.Background()); err == nil {
+			fmt.Fprintf(b, "chunks = %d\n", count)
+		} else {
+			fmt.Fprintf(b, "chunks = unknown (%v)\n", err)
+		}
+	}
+	b.WriteString("\n")
 }

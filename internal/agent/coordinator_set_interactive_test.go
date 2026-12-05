@@ -17,7 +17,6 @@ func coderToolNames(t *testing.T, c *coordinator) map[string]bool {
 	c.agentMu.RLock()
 	sa := c.agents[config.AgentCoder]
 	c.agentMu.RUnlock()
-	require.NoError(t, sa.WaitReady())
 	concrete, ok := sa.(*sessionAgent)
 	require.True(t, ok, "the gate test coordinator builds a real sessionAgent")
 	names := make(map[string]bool)

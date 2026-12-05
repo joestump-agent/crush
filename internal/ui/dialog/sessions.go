@@ -21,6 +21,9 @@ import (
 // SessionsID is the identifier for the session selector dialog.
 const SessionsID = "session"
 
+// sessionInfoMaxPercent is the most of a row a timestamp may take before timestamps are hidden.
+const sessionInfoMaxPercent = 35
+
 const sessionDoubleClickThreshold = 400 * time.Millisecond
 
 type sessionsMode uint8
@@ -34,37 +37,20 @@ const (
 
 // Session is a session selector dialog.
 type Session struct {
-	com                *common.Common
-	help               help.Model
-	list               *list.FilterableList
-	input              textinput.Model
-	selectedSessionInx int
-	sessions           []session.Session
-	// children maps a parent session ID to its inspectable sub-agent
-	// task sessions (#314). They nest under their parent through the
-	// same sub-menu pattern the commands dialog uses. It starts empty:
-	// the batch is fetched off the Update loop (#409) and applied by
-	// SetChildren once it lands.
-	children map[string][]session.Session
-	// childrenLoaded reports whether the child-session batch has
-	// landed. Until it has, ctrl+] reports "Loading" instead of
-	// "no sub-agent sessions" — empty means unknown, not none.
-	childrenLoaded bool
+	com      *common.Common
+	help     help.Model
+	list     *list.FilterableList
+	input    textinput.Model
+	sessions []session.Session
 
-	// menuStack / breadcrumb implement the sub-menu: one level per
-	// entered parent, mirroring dialog/commands.go.
-	menuStack  []sessionsMenuLevel
-	breadcrumb []string
-
-	sessionsMode  sessionsMode
-	bodyArea      image.Rectangle
-	mouseScrolled bool
-	lastClickTime time.Time
-	lastClickID   string
+	sessionsMode        sessionsMode
+	bodyArea            image.Rectangle
+	scrolledToSelection bool
+	lastClickTime       time.Time
+	lastClickID         string
 
 	keyMap struct {
 		Select        key.Binding
-		Agents        key.Binding
 		Next          key.Binding
 		Previous      key.Binding
 		UpDown        key.Binding
@@ -76,12 +62,6 @@ type Session struct {
 		CancelDelete  key.Binding
 		Close         key.Binding
 	}
-}
-
-// sessionsMenuLevel is one pushed sub-menu level: the items to restore
-// when the level is popped.
-type sessionsMenuLevel struct {
-	items []list.Item
 }
 
 var _ Dialog = (*Session)(nil)
@@ -96,15 +76,11 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 		return nil, err
 	}
 
-	// Sub-agent children are fetched in one batch off the Update loop
-	// (#409) and applied by SetChildren when the model receives the
-	// result, so opening the picker stays synchronous-fetch free.
-	s.children = make(map[string][]session.Session)
-
 	s.sessions = sessions
+	var selectedInx int
 	for i, sess := range sessions {
 		if sess.ID == selectedSessionID {
-			s.selectedSessionInx = i
+			selectedInx = i
 			break
 		}
 	}
@@ -113,9 +89,9 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 	help.Styles = com.Styles.DialogHelpStyles()
 
 	s.help = help
-	s.list = list.NewFilterableList(sessionItems(com.Styles, sessionsModeNormal, s.childCount, sessions...)...)
+	s.list = list.NewFilterableList(sessionItems(com.Styles, sessionsModeNormal, sessions...)...)
 	s.list.Focus()
-	s.list.SetSelected(s.selectedSessionInx)
+	s.list.SetSelected(selectedInx)
 
 	s.input = textinput.New()
 	s.input.SetVirtualCursor(false)
@@ -125,12 +101,7 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 
 	s.keyMap.Select = key.NewBinding(
 		key.WithKeys("enter", "tab", "ctrl+y"),
-		key.WithHelp("enter", "choose"),
-	)
-	// The same chord that drills into an agent block in the chat (#314).
-	s.keyMap.Agents = key.NewBinding(
-		key.WithKeys("ctrl+]"),
-		key.WithHelp("ctrl+]", "agents"),
+		key.WithHelp("enter", "open"),
 	)
 	s.keyMap.Next = key.NewBinding(
 		key.WithKeys("down", "ctrl+n"),
@@ -140,10 +111,7 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 		key.WithKeys("up", "ctrl+p"),
 		key.WithHelp("↑", "previous item"),
 	)
-	s.keyMap.UpDown = key.NewBinding(
-		key.WithKeys("up", "down"),
-		key.WithHelp("↑↓", "choose"),
-	)
+	s.keyMap.UpDown = upDownKey("choose")
 	s.keyMap.Delete = key.NewBinding(
 		key.WithKeys("ctrl+x"),
 		key.WithHelp("ctrl+x", "delete"),
@@ -156,10 +124,7 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 		key.WithKeys("enter"),
 		key.WithHelp("enter", "confirm"),
 	)
-	s.keyMap.CancelRename = key.NewBinding(
-		key.WithKeys("esc"),
-		key.WithHelp("esc", "cancel"),
-	)
+	s.keyMap.CancelRename = cancelKey
 	s.keyMap.ConfirmDelete = key.NewBinding(
 		key.WithKeys("y", "enter"),
 		key.WithHelp("y", "delete"),
@@ -187,21 +152,22 @@ func (s *Session) HandleMsg(msg tea.Msg) Action {
 			switch {
 			case key.Matches(msg, s.keyMap.ConfirmDelete):
 				action := s.confirmDeleteSession()
-				s.rebuildItems()
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.sessions...)...)
+				s.list.ScrollToSelected()
 				return action
 			case key.Matches(msg, s.keyMap.CancelDelete):
 				s.sessionsMode = sessionsModeNormal
-				s.rebuildItems()
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.sessions...)...)
 			}
 		case sessionsModeUpdating:
 			switch {
 			case key.Matches(msg, s.keyMap.ConfirmRename):
 				action := s.confirmRenameSession()
-				s.rebuildItems()
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.sessions...)...)
 				return action
 			case key.Matches(msg, s.keyMap.CancelRename):
 				s.sessionsMode = sessionsModeNormal
-				s.rebuildItems()
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.sessions...)...)
 			default:
 				item := s.list.SelectedItem()
 				if item == nil {
@@ -214,20 +180,20 @@ func (s *Session) HandleMsg(msg tea.Msg) Action {
 		default:
 			switch {
 			case key.Matches(msg, s.keyMap.Close):
-				if s.inSubMenu() {
-					s.popMenu()
-					return nil
-				}
 				return ActionClose{}
-			case key.Matches(msg, s.keyMap.Rename) && !s.inSubMenu():
+			case key.Matches(msg, s.keyMap.Rename):
+				// Nothing to rename when the filter matches no session.
+				if s.selectedSessionItem() == nil {
+					break
+				}
 				s.sessionsMode = sessionsModeUpdating
-				s.rebuildItems()
-			case key.Matches(msg, s.keyMap.Delete) && !s.inSubMenu():
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeUpdating, s.sessions...)...)
+			case key.Matches(msg, s.keyMap.Delete):
 				if s.isCurrentSessionBusy() {
 					return ActionCmd{util.ReportWarn("Agent is busy, please wait...")}
 				}
 				s.sessionsMode = sessionsModeDeleting
-				s.rebuildItems()
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeDeleting, s.sessions...)...)
 			case key.Matches(msg, s.keyMap.Previous):
 				s.list.Focus()
 				if s.list.IsSelectedFirst() {
@@ -249,22 +215,6 @@ func (s *Session) HandleMsg(msg tea.Msg) Action {
 					sessionItem := item.(*SessionItem)
 					return ActionSelectSession{sessionItem.Session}
 				}
-			case key.Matches(msg, s.keyMap.Agents) && !s.inSubMenu():
-				// Enter keeps opening the session itself; its sub-agent
-				// task sessions are one chord away (#314).
-				if item := s.list.SelectedItem(); item != nil {
-					sessionItem := item.(*SessionItem)
-					if !s.childrenLoaded {
-						// The batch is still in flight (#409): empty
-						// means unknown, not none.
-						return ActionCmd{util.ReportInfo("Loading sub-agent sessions…")}
-					}
-					if len(s.children[sessionItem.Session.ID]) == 0 {
-						return ActionCmd{util.ReportInfo("No sub-agent sessions to inspect")}
-					}
-					s.pushMenu(sessionItem)
-					return nil
-				}
 			default:
 				prevValue := s.input.Value()
 				var cmd tea.Cmd
@@ -281,7 +231,6 @@ func (s *Session) HandleMsg(msg tea.Msg) Action {
 	case common.CoalescedWheelMsg:
 		if image.Pt(msg.Mouse.X, msg.Mouse.Y).In(s.sessionListArea()) {
 			s.list.ScrollBy(int(msg.DeltaY))
-			s.mouseScrolled = true
 		}
 	case tea.MouseClickMsg:
 		return s.handleMouseClick(msg)
@@ -323,105 +272,6 @@ func (s *Session) resetMouseClick() {
 	s.lastClickID = ""
 }
 
-// rebuildItems rebuilds the top-level session items for the current
-// mode, re-deriving each row's sub-agent count.
-func (s *Session) rebuildItems() {
-	s.list.SetItems(sessionItems(s.com.Styles, s.sessionsMode, s.childCount, s.sessions...)...)
-}
-
-// childCount returns the number of inspectable sub-agent sessions nested
-// under the given session (#314).
-func (s *Session) childCount(id string) int {
-	return len(s.children[id])
-}
-
-// ChildrenLoaded reports whether the child-session batch has landed
-// (#409). Until it has, ctrl+] reports "Loading" rather than offering an
-// empty sub-menu.
-func (s *Session) ChildrenLoaded() bool {
-	return s.childrenLoaded
-}
-
-// SetChildren applies the child-session batch fetched off the Update
-// loop (#409). It groups the sessions by their parent, keeps only
-// inspectable agent-tool task sessions (IDs carrying the
-// "messageID$$toolCallID" shape, which excludes the title-generation
-// helper sessions — the same filter the constructor applied before
-// #409), and refreshes the row counts in place so the filter text,
-// selection and scroll all survive the batch landing.
-func (s *Session) SetChildren(all []session.Session) {
-	byParent := make(map[string][]session.Session)
-	for _, kid := range all {
-		if _, _, ok := s.com.Workspace.ParseAgentToolSessionID(kid.ID); ok {
-			byParent[kid.ParentSessionID] = append(byParent[kid.ParentSessionID], kid)
-		}
-	}
-	s.children = byParent
-	s.childrenLoaded = true
-
-	for _, item := range s.list.Items() {
-		if si, ok := item.(*SessionItem); ok && !si.child {
-			si.SetAgentCount(len(s.children[si.Session.ID]))
-		}
-	}
-	// A sub-menu open before the batch landed snapshots the parent
-	// rows; they are the same pointers, so counts on the snapshot
-	// refresh with the walk above. Nothing else to do: the FilterableList
-	// re-derives its visible items from the same pointers each frame.
-}
-
-// inSubMenu reports whether the dialog is currently inside a sub-menu.
-func (s *Session) inSubMenu() bool {
-	return len(s.menuStack) > 0
-}
-
-// pushMenu saves the current list state and navigates into the parent's
-// sub-agent sub-menu (#314).
-func (s *Session) pushMenu(parent *SessionItem) {
-	// Clear any active filter before snapshotting so popping back
-	// restores the full parent list, not the matched subset.
-	s.input.SetValue("")
-	s.list.SetFilter("")
-
-	s.menuStack = append(s.menuStack, sessionsMenuLevel{items: s.list.FilteredItems()})
-	s.breadcrumb = append(s.breadcrumb, parent.Title)
-
-	children := s.children[parent.Session.ID]
-	kids := make([]list.FilterableItem, len(children))
-	for i, kid := range children {
-		item := newSessionItem(s.com.Styles, sessionsModeNormal, kid)
-		item.child = true
-		kids[i] = item
-	}
-	s.list.SetItems(kids...)
-	s.list.SetFilter("")
-	s.list.ScrollToTop()
-	s.list.SetSelected(0)
-	s.input.SetValue("")
-}
-
-// popMenu restores the previous menu level.
-func (s *Session) popMenu() {
-	if len(s.menuStack) == 0 {
-		return
-	}
-	level := s.menuStack[len(s.menuStack)-1]
-	s.menuStack = s.menuStack[:len(s.menuStack)-1]
-	s.breadcrumb = s.breadcrumb[:len(s.breadcrumb)-1]
-
-	fitems := make([]list.FilterableItem, 0, len(level.items))
-	for _, item := range level.items {
-		if fi, ok := item.(list.FilterableItem); ok {
-			fitems = append(fitems, fi)
-		}
-	}
-	s.list.SetItems(fitems...)
-	s.list.SetFilter("")
-	s.list.ScrollToTop()
-	s.list.SetSelected(0)
-	s.input.SetValue("")
-}
-
 // Cursor returns the cursor position relative to the dialog.
 func (s *Session) Cursor() *tea.Cursor {
 	return InputCursor(s.com.Styles, s.input.Cursor())
@@ -430,105 +280,56 @@ func (s *Session) Cursor() *tea.Cursor {
 // Draw implements [Dialog].
 func (s *Session) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	t := s.com.Styles
-	s.bodyArea = image.Rectangle{}
-	width := max(0, min(defaultDialogMaxWidth, area.Dx()-t.Dialog.View.GetHorizontalBorderSize()))
-	height := max(0, min(defaultDialogHeight, area.Dy()-t.Dialog.View.GetVerticalBorderSize()))
-	innerWidth := width - t.Dialog.View.GetHorizontalFrameSize()
-	s.input.SetWidth(dialogInputTextWidth(t, s.input, innerWidth))
-	listHeight, listTotalHeight, listWidth := sizeDialogList(t, s.list, innerWidth, height)
-
-	// Hide the timestamps uniformly when the widest would crowd the title.
-	applyInfoColumnVisibility(s.list.FilteredItems(), listWidth, sessionInfoMaxPercent)
-
-	// This makes it so we do not scroll the list if we don't have to
-	start, end := s.list.VisibleItemIndices()
-
-	// if selected index is outside visible range, scroll to it
-	if !s.mouseScrolled && (s.selectedSessionInx < start || s.selectedSessionInx > end) {
-		s.list.ScrollToSelected()
-	}
-
+	f := newPickerFrame(t, area, defaultDialogMaxWidth, defaultDialogHeight, &s.input, &s.help, s)
+	f.Title = "Sessions"
 	var cur *tea.Cursor
-	rc := NewRenderContext(t, width)
-	rc.Title = "Sessions"
-	if s.inSubMenu() {
-		rc.Title = "Sessions ▸ " + strings.Join(s.breadcrumb, " ▸ ")
-	}
+	var renaming *SessionItem
+	messageHeight := 0
 	switch s.sessionsMode {
 	case sessionsModeDeleting:
-		rc.TitleStyle = t.Dialog.Sessions.DeletingTitle
-		rc.TitleGradientFromColor = t.Dialog.Sessions.DeletingTitleGradientFromColor
-		rc.TitleGradientToColor = t.Dialog.Sessions.DeletingTitleGradientToColor
-		rc.ViewStyle = t.Dialog.Sessions.DeletingView
-		rc.AddPart(t.Dialog.Sessions.DeletingMessage.Render("Delete this session?"))
+		f.TitleStyle = t.Dialog.Sessions.DeletingTitle
+		f.TitleGradientFromColor = t.Dialog.Sessions.DeletingTitleGradientFromColor
+		f.TitleGradientToColor = t.Dialog.Sessions.DeletingTitleGradientToColor
+		f.ViewStyle = t.Dialog.Sessions.DeletingView
+		f.AddPart(t.Dialog.Sessions.DeletingMessage.Render("Delete this session?"))
 	case sessionsModeUpdating:
-		rc.TitleStyle = t.Dialog.Sessions.RenamingingTitle
-		rc.TitleGradientFromColor = t.Dialog.Sessions.RenamingTitleGradientFromColor
-		rc.TitleGradientToColor = t.Dialog.Sessions.RenamingTitleGradientToColor
-		rc.ViewStyle = t.Dialog.Sessions.RenamingView
+		f.TitleStyle = t.Dialog.Sessions.RenamingingTitle
+		f.TitleGradientFromColor = t.Dialog.Sessions.RenamingTitleGradientFromColor
+		f.TitleGradientToColor = t.Dialog.Sessions.RenamingTitleGradientToColor
+		f.ViewStyle = t.Dialog.Sessions.RenamingView
 		message := t.Dialog.Sessions.RenamingingMessage.Render("Rename this session?")
-		rc.AddPart(message)
-		item := s.selectedSessionItem()
-		if item == nil {
+		f.AddPart(message)
+		renaming = s.selectedSessionItem()
+		if renaming == nil {
+			s.bodyArea = image.Rectangle{}
 			return nil
 		}
-		cur = item.Cursor()
-		start, end := s.list.VisibleItemIndices()
-		cur = renameCursorOffset(t, cur, lipgloss.Height(message), start, end, s.list.Selected())
+		cur = renaming.Cursor()
+		messageHeight = lipgloss.Height(message)
 	default:
-		inputView := t.Dialog.InputPrompt.Render(s.input.View())
+		f.addInput()
 		cur = s.Cursor()
-		rc.AddPart(inputView)
 	}
-	bodyView := t.Dialog.List.Height(s.list.Height()).Render(s.list.Render())
-	bodyView = joinScrollbar(t, bodyView, listHeight, listTotalHeight, listHeight, s.list.Offset())
-	rc.AddPart(bodyView)
-	rc.Help = renderDialogHelp(t, &s.help, s, innerWidth)
+	msg := emptyNoMatches
+	if len(s.sessions) == 0 {
+		msg = "No sessions yet."
+	}
+	f.addList(s.list, len(s.list.FilteredItems()) == 0, msg, func(listWidth int) {
+		applyInfoColumnVisibility(s.list.FilteredItems(), listWidth, sessionInfoMaxPercent)
+		if !s.scrolledToSelection {
+			s.scrolledToSelection = true
+			s.list.ScrollToSelected()
+		}
+		if renaming != nil {
+			start, end := s.list.VisibleItemIndices()
+			cur = renameCursorOffset(t, cur, messageHeight, start, end, s.list.Selected())
+		}
+	})
 
-	view := rc.Render()
-	s.updateSessionListArea(area, view, bodyView, rc.Help, rc.ViewStyle, t.Dialog.List, innerWidth, listHeight)
-
+	view := f.Render()
+	s.bodyArea = f.listArea(area, view)
 	DrawCenterCursor(scr, area, view, cur)
 	return cur
-}
-
-func (s *Session) updateSessionListArea(
-	area uv.Rectangle,
-	view string,
-	bodyView string,
-	helpView string,
-	viewStyle lipgloss.Style,
-	bodyStyle lipgloss.Style,
-	bodyWidth int,
-	bodyHeight int,
-) {
-	viewWidth, viewHeight := lipgloss.Size(view)
-	dialogArea := common.CenterRect(area, min(viewWidth, area.Dx()), min(viewHeight, area.Dy()))
-	bodyViewTop := dialogArea.Max.Y -
-		viewStyle.GetMarginBottom() -
-		viewStyle.GetBorderBottomSize() -
-		viewStyle.GetPaddingBottom() -
-		lipgloss.Height(helpView) -
-		lipgloss.Height(bodyView)
-	bodyMin := image.Pt(
-		dialogArea.Min.X+
-			viewStyle.GetMarginLeft()+
-			viewStyle.GetBorderLeftSize()+
-			viewStyle.GetPaddingLeft()+
-			bodyStyle.GetMarginLeft()+
-			bodyStyle.GetBorderLeftSize()+
-			bodyStyle.GetPaddingLeft(),
-		bodyViewTop+
-			bodyStyle.GetMarginTop()+
-			bodyStyle.GetBorderTopSize()+
-			bodyStyle.GetPaddingTop(),
-	)
-	s.bodyArea = image.Rect(
-		bodyMin.X,
-		bodyMin.Y,
-		bodyMin.X+bodyWidth,
-		bodyMin.Y+bodyHeight,
-	).Intersect(dialogArea).Intersect(area)
 }
 
 func (s *Session) sessionListArea() image.Rectangle {
@@ -625,13 +426,6 @@ func (s *Session) isCurrentSessionBusy() bool {
 
 // ShortHelp implements [help.KeyMap].
 func (s *Session) ShortHelp() []key.Binding {
-	if s.inSubMenu() {
-		return []key.Binding{
-			s.keyMap.UpDown,
-			s.keyMap.Select,
-			s.keyMap.Close,
-		}
-	}
 	switch s.sessionsMode {
 	case sessionsModeDeleting:
 		return []key.Binding{
@@ -644,36 +438,8 @@ func (s *Session) ShortHelp() []key.Binding {
 			s.keyMap.CancelRename,
 		}
 	default:
-		if s.selectedHasChildren() {
-			// The help line truncates, so the ctrl+] hint leads the
-			// optional bindings while it applies.
-			return []key.Binding{
-				s.keyMap.UpDown,
-				s.keyMap.Select,
-				s.keyMap.Agents,
-				s.keyMap.Rename,
-				s.keyMap.Delete,
-				s.keyMap.Close,
-			}
-		}
-		return []key.Binding{
-			s.keyMap.UpDown,
-			s.keyMap.Rename,
-			s.keyMap.Delete,
-			s.keyMap.Select,
-			s.keyMap.Close,
-		}
+		return dialogHelp(s.keyMap.Select, s.keyMap.Close, s.keyMap.UpDown, s.keyMap.Rename, s.keyMap.Delete)
 	}
-}
-
-// selectedHasChildren reports whether the selected top-level row has
-// sub-agent task sessions to open with ctrl+].
-func (s *Session) selectedHasChildren() bool {
-	if s.inSubMenu() {
-		return false
-	}
-	item, ok := s.list.SelectedItem().(*SessionItem)
-	return ok && item != nil && s.childCount(item.Session.ID) > 0
 }
 
 // FullHelp implements [help.KeyMap].
@@ -684,28 +450,19 @@ func (s *Session) FullHelp() [][]key.Binding {
 		s.keyMap.Rename,
 		s.keyMap.Delete,
 		s.keyMap.Select,
-		s.keyMap.Agents,
 		s.keyMap.Close,
 	}
 
-	if s.inSubMenu() {
+	switch s.sessionsMode {
+	case sessionsModeDeleting:
 		slice = []key.Binding{
-			s.keyMap.UpDown,
-			s.keyMap.Select,
-			s.keyMap.Close,
+			s.keyMap.ConfirmDelete,
+			s.keyMap.CancelDelete,
 		}
-	} else {
-		switch s.sessionsMode {
-		case sessionsModeDeleting:
-			slice = []key.Binding{
-				s.keyMap.ConfirmDelete,
-				s.keyMap.CancelDelete,
-			}
-		case sessionsModeUpdating:
-			slice = []key.Binding{
-				s.keyMap.ConfirmRename,
-				s.keyMap.CancelRename,
-			}
+	case sessionsModeUpdating:
+		slice = []key.Binding{
+			s.keyMap.ConfirmRename,
+			s.keyMap.CancelRename,
 		}
 	}
 	for i := 0; i < len(slice); i += 4 {

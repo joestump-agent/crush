@@ -78,8 +78,8 @@ func dispatchQuestionAbort(run dispatchRun, err error) error {
 // questions take turns on, made on first use: tests build the
 // coordinator struct directly.
 func (c *coordinator) dispatchQuestionSlot() chan struct{} {
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	c.liveDispatchMu.Lock()
+	defer c.liveDispatchMu.Unlock()
 	if c.dispatchQuestions == nil {
 		c.dispatchQuestions = make(chan struct{}, 1)
 	}

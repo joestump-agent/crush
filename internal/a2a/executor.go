@@ -80,7 +80,8 @@ var _ TodoSource = (*dispatch.TodoCollector)(nil)
 // A nil source disables questions; the run lifecycle is unchanged.
 type QuestionSource interface {
 	Subscribe(ctx context.Context) <-chan pubsub.Event[question.Request]
-	Answer(answers []question.Answer) bool
+	// Answer delivers answers to the pending batch with the given ID.
+	Answer(batchID string, answers []question.Answer) bool
 }
 
 // Compile-time proof that a question service is a QuestionSource.
@@ -608,7 +609,7 @@ func (e *Executor) executeAnswer(ctx context.Context, execCtx *a2asrv.ExecutorCo
 	if parked.permission != nil {
 		resolved = e.decidePermission(execCtx.Message, *parked.permission)
 	} else {
-		resolved = e.questions.Answer(questionAnswers(execCtx.Message, *parked.question))
+		resolved = e.questions.Answer(parked.question.ID, questionAnswers(execCtx.Message, *parked.question))
 	}
 	if !resolved {
 		// The question or request was withdrawn before the answer

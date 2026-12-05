@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/config"
@@ -235,10 +235,9 @@ func newTodoTestAgentOpts(t *testing.T, env fakeEnv, model fantasy.LanguageModel
 	}
 	ts = append(ts, tools.NewTodosTool(env.sessions))
 	options := SessionAgentOptions{
-		LargeModel:      largeModel,
-		SmallModel:      smallModel,
+		Models:          func() ModelSet { return ModelSet{Large: largeModel, Small: smallModel} },
 		SystemPrompt:    "system",
-		IsYolo:          true,
+		Permissions:     newTestPermissionService(env.workingDir, true, nil),
 		Sessions:        env.sessions,
 		Messages:        env.messages,
 		Tools:           ts,
@@ -248,7 +247,7 @@ func newTodoTestAgentOpts(t *testing.T, env fakeEnv, model fantasy.LanguageModel
 		opt(&options)
 	}
 	sa := NewSessionAgent(options).(*sessionAgent)
-	env.joinTitles(sa)
+	joinTitles(t, sa)
 	return sa
 }
 
