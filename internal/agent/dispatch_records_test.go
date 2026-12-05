@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -121,6 +122,49 @@ func TestReconcileDispatchDeliveries(t *testing.T) {
 	records.mu.Lock()
 	defer records.mu.Unlock()
 	require.ElementsMatch(t, []string{"d-alive", "d-gone"}, records.delivered)
+}
+
+// Startup reconcile runs before the UI loads: it must hand each
+// re-delivery to a detached report turn rather than wait out a full turn
+// of the parent's model.
+func TestReconcileDispatchDeliveriesDoesNotWaitForTheTurn(t *testing.T) {
+	c, main, parentID := newDeliveryEnv(t)
+	main.gate = make(chan struct{})
+	release := sync.OnceFunc(func() { close(main.gate) })
+	// Cleanups run last-in first-out: this one opens the gate before the
+	// reaper waits on the held turn.
+	t.Cleanup(release)
+	records := &fakeRecordStore{
+		undelivered: []dispatch.UndeliveredDispatch{{
+			ParentSessionID: parentID,
+			Result: dispatch.DispatchResult{
+				DispatchID: "d-slow",
+				Handle:     "slow",
+				Status:     dispatch.StatusCompleted,
+			},
+		}},
+	}
+	c.dispatchRecords = records
+
+	returned := make(chan struct{})
+	go func() {
+		c.ReconcileDispatchDeliveries(t.Context())
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconcile waited on the parent's report turn")
+	}
+	require.Eventually(t, func() bool { return main.runCount() == 1 },
+		10*time.Second, 25*time.Millisecond, "the re-delivery still runs")
+
+	release()
+	require.Eventually(t, func() bool {
+		records.mu.Lock()
+		defer records.mu.Unlock()
+		return slices.Equal(records.delivered, []string{"d-slow"})
+	}, 10*time.Second, 25*time.Millisecond, "the finished turn stamps the record")
 }
 
 func TestReconcileDispatchDeliveriesNilRecords(t *testing.T) {

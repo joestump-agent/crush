@@ -944,12 +944,18 @@ type fakeMainAgent struct {
 	queue   atomic.Bool
 	cancels atomic.Int64
 	clears  atomic.Int64
+	// gate, when set, holds every turn after it is recorded until the
+	// channel is closed: a parent busy with a long report turn.
+	gate chan struct{}
 }
 
 func (f *fakeMainAgent) Run(_ context.Context, call SessionAgentCall) (*fantasy.AgentResult, error) {
 	f.mu.Lock()
 	f.runs = append(f.runs, call)
 	f.mu.Unlock()
+	if f.gate != nil {
+		<-f.gate
+	}
 	if f.queue.Load() {
 		return nil, nil
 	}
@@ -1105,11 +1111,13 @@ func newDeliveryEnv(t *testing.T) (*coordinator, *fakeMainAgent, string) {
 // (#388): the main agent's turn carries the report part under the
 // dispatch's handle, and its prompt is the report text, so the model
 // reads the review decision the terminal message asks for. The run
-// carries no RunID of its own.
+// carries no RunID of its own: the dispatch's context still holds the
+// dispatching tool call's, and echoing it would close a run the client
+// already saw finish, or report a dropped report as that run canceled.
 func TestDeliverDispatchResultToParentSession(t *testing.T) {
 	c, main, parentID := newDeliveryEnv(t)
 
-	c.deliverDispatchResult(t.Context(), parentID, dispatch.DispatchResult{
+	c.deliverDispatchResult(WithRunID(t.Context(), "dispatching-tool-call-run"), parentID, dispatch.DispatchResult{
 		DispatchID:  "d-deliver",
 		Handle:      "tester",
 		Branch:      "crush-dispatch-d-deliver",

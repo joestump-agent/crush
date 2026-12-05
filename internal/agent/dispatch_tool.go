@@ -1114,7 +1114,10 @@ func (c *coordinator) runDispatch(ctx context.Context, run dispatchRun) {
 		slog.Warn("Served dispatch carried no usage; parent cost unchanged", "child_session", run.sessionID, "parent_session", run.parentSessionID)
 	}
 
-	c.deliverDispatchResult(ctx, run.parentSessionID, terminal)
+	// Detached: the report turn is the parent's, and may run for as long
+	// as the parent keeps working. The dispatch's teardown (its slot, its
+	// A2A server, its toolchain) must not wait for it.
+	c.startDispatchRun(func() { c.deliverDispatchResult(ctx, run.parentSessionID, terminal) })
 }
 
 // persistDispatchTerminalResult records the terminal DispatchResult on
@@ -1514,12 +1517,20 @@ func (c *coordinator) assembleDispatchResult(ctx context.Context, run dispatchRu
 // forgotten. The durable record is stamped delivered once the report is
 // in the transcript, so a restart does not re-deliver it. Shutdown starts
 // no parent delivery turn (#372): the terminal result is already recorded.
+//
+// The report turn runs to completion before this returns, so the callers
+// that must not wait on the parent's turn (the dispatch's own teardown,
+// startup reconcile) call it detached. A dispatch's ctx is its root, which
+// still carries the dispatching tool call's RunID and is canceled by the
+// dispatch's teardown: the report turn keeps neither, so it is never taken
+// for the tool call's run and it outlives the dispatch it reports on.
 func (c *coordinator) deliverDispatchResult(ctx context.Context, parentSessionID string, terminal dispatch.DispatchResult) {
 	if c.shuttingDown.Load() {
 		slog.Debug("Dispatch result delivery skipped: shutting down", "parent_session", parentSessionID, "dispatch_id", terminal.DispatchID)
 		return
 	}
-	if _, err := c.sessions.Get(context.WithoutCancel(ctx), parentSessionID); err != nil {
+	ctx = WithRunID(context.WithoutCancel(ctx), "")
+	if _, err := c.sessions.Get(ctx, parentSessionID); err != nil {
 		slog.Debug("Dispatch result dropped: parent session is gone", "parent_session", parentSessionID, "dispatch_id", terminal.DispatchID)
 		return
 	}
@@ -1701,7 +1712,9 @@ func (c *coordinator) ReconcileDispatchDeliveries(ctx context.Context) {
 		// reloaded card renders, in either workspace mode (#410, #421).
 		// The parent's tool result was written long ago, so one look.
 		c.persistDispatchTerminalResult(ctx, u.ParentSessionID, u.Result.SessionID, 0, u.Result)
-		c.deliverDispatchResult(ctx, u.ParentSessionID, u.Result)
+		// Detached: this runs at startup, before the UI loads, and the
+		// report turn is a full turn of the parent's model.
+		c.startDispatchRun(func() { c.deliverDispatchResult(ctx, u.ParentSessionID, u.Result) })
 	}
 }
 
