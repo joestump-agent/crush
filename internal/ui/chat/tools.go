@@ -345,6 +345,8 @@ func NewToolMessageItem(
 		} else {
 			item = NewAgentToolMessageItem(sty, toolCall, result, canceled)
 		}
+	case legacyDispatchToolName:
+		item = NewDispatchToolMessageItem(sty, toolCall, result, canceled)
 	case agent.AgentSendToolName, agent.AgentStatusToolName, agent.AgentStopToolName:
 		item = NewAgentControlToolMessageItem(sty, toolCall, result, canceled)
 	case tools.AgenticFetchToolName:
@@ -2197,6 +2199,11 @@ func (t *baseToolMessageItem) formatAgentResultForCopy() string {
 
 	return result.String()
 }
+
+// legacyDispatchToolName is the retired dispatch_agent tool, whose
+// isolated runs agent_dispatch absorbed (#600). Sessions saved before
+// that still carry its calls, and they keep rendering as dispatch cards.
+const legacyDispatchToolName = "dispatch_agent"
 
 // IsIsolatedDispatch reports whether an agent_dispatch call ran (or runs)
 // its subagent in an isolated worktree, which renders as a dispatch card

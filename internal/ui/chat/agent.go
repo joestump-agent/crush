@@ -32,7 +32,8 @@ type NestedToolContainer interface {
 // read before the items are built.
 func HasNestedTools(toolName string) bool {
 	switch toolName {
-	case agent.AgentToolName, agent.AgentDispatchToolName, tools.AgenticFetchToolName:
+	case agent.AgentToolName, agent.AgentDispatchToolName, tools.AgenticFetchToolName,
+		legacyDispatchToolName:
 		return true
 	}
 	return false
