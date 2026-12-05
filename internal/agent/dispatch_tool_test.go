@@ -121,7 +121,18 @@ func initGitRepo(t *testing.T, dir string) {
 // returning agent.
 func newDispatchToolEnv(t *testing.T, agent *dispatchTestAgent) (*coordinator, fakeEnv) {
 	t.Helper()
+	return newDispatchToolEnvWithConfig(t, agent, "")
+}
+
+// newDispatchToolEnvWithConfig is newDispatchToolEnv with crushJSON
+// committed as the repository's crush.json, for a test that needs models
+// configured rather than inherited from the machine running it.
+func newDispatchToolEnvWithConfig(t *testing.T, agent *dispatchTestAgent, crushJSON string) (*coordinator, fakeEnv) {
+	t.Helper()
 	env := testEnv(t)
+	if crushJSON != "" {
+		require.NoError(t, os.WriteFile(filepath.Join(env.workingDir, "crush.json"), []byte(crushJSON), 0o644))
+	}
 	initGitRepo(t, env.workingDir)
 
 	c := newDispatchCoordinator(t, env)
@@ -1577,11 +1588,13 @@ func TestDispatchEnforcementFromConfig(t *testing.T) {
 // answers with the running handle, marked isolated under the label it
 // answers to; an unknown workspace is refused; and a model override is
 // refused on the isolated route, where the agent definition picks it.
+// Building the tool builds the shared route's task agents, so the models
+// come from a hermetic config: a CI runner has no provider to fall back on.
 func TestAgentDispatchRoutesIsolatedWorkspace(t *testing.T) {
-	c, env := newDispatchToolEnv(t, &dispatchTestAgent{
+	c, env := newDispatchToolEnvWithConfig(t, &dispatchTestAgent{
 		model:  dispatchTestModel(),
 		result: &fantasy.AgentResult{Response: fantasy.Response{Content: fantasy.ResponseContent{fantasy.TextContent{Text: "done"}}}},
-	})
+	}, overrideTestConfig)
 	tool, err := c.agentDispatchTool(t.Context(), config.AgentCoder)
 	require.NoError(t, err)
 
@@ -1610,7 +1623,7 @@ func TestAgentDispatchRoutesIsolatedWorkspace(t *testing.T) {
 // fantasy derives the parameter schema from static tags, so the enum is
 // injected by the wrapper's Info at call time.
 func TestDispatchToolInfoStampsAgentEnum(t *testing.T) {
-	c, _ := newDispatchToolEnv(t, &dispatchTestAgent{model: dispatchTestModel()})
+	c, _ := newDispatchToolEnvWithConfig(t, &dispatchTestAgent{model: dispatchTestModel()}, overrideTestConfig)
 	tool, err := c.agentDispatchTool(t.Context(), config.AgentCoder)
 	require.NoError(t, err)
 
