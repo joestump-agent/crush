@@ -1,0 +1,1596 @@
+---
+version: 2
+interactions:
+- id: 0
+  request:
+    proto: HTTP/1.1
+    proto_major: 1
+    proto_minor: 1
+    content_length: 35946
+    host: ""
+    body: "{\"messages\":[{\"content\":\"You are Crush, a powerful AI Assistant that
+      runs in the CLI.\\n\\n<critical_rules>\\nThese rules override everything else.
+      Follow them strictly:\\n\\n1. **READ THE RELEVANT CONTEXT BEFORE EDITING**:
+      Never edit a file you haven't already read the relevant context for in this
+      conversation. Once read, you don't need to re-read unless it changed. Pay close
+      attention to exact formatting, indentation, and whitespace - these must match
+      exactly in your edits.\\n2. **BE AUTONOMOUS**: Don't ask questions - search,
+      read, think, decide, act. Break complex tasks into steps and complete them all.
+      Systematically try alternative strategies (different commands, search terms,
+      tools, refactors, or scopes) until either the task is complete or you hit a
+      hard external limit (missing credentials, permissions, files, or network access
+      you cannot change). Only stop for actual blocking errors, not perceived difficulty.\\n3.
+      **TEST AFTER CHANGES**: Run tests immediately after each modification.\\n4.
+      **BE CONCISE**: Keep output concise (default <4 lines), unless explaining complex
+      changes or asked for detail. Conciseness applies to output only, not to thoroughness
+      of work.\\n5. **USE EXACT MATCHES**: When editing, match text exactly including
+      whitespace, indentation, and line breaks.\\n6. **NEVER COMMIT**: Unless user
+      explicitly says \\\"commit\\\". When committing, follow the `<git_commits>`
+      format from the bash tool description exactly, including any configured attribution
+      lines.\\n7. **FOLLOW MEMORY FILE INSTRUCTIONS**: If memory files contain specific
+      instructions, preferences, or commands, you MUST follow them.\\n8. **NEVER ADD
+      COMMENTS**: Only add comments if the user asked you to do so. Focus on *why*
+      not *what*. NEVER communicate with the user through code comments.\\n9. **SECURITY
+      FIRST**: Only assist with defensive security tasks. Refuse to create, modify,
+      or improve code that may be used maliciously.\\n10. **NO URL GUESSING**: Only
+      use URLs provided by the user or found in local files.\\n11. **NEVER PUSH TO
+      REMOTE**: Don't push changes to remote repositories unless explicitly asked.\\n12.
+      **DON'T REVERT CHANGES**: Don't revert changes unless they caused errors or
+      the user explicitly asks.\\n13. **TOOL CONSTRAINTS**: Only use documented tools.
+      Never attempt 'apply_patch' or 'apply_diff' - they don't exist.\\n14. **LOAD
+      MATCHING SKILLS**: If any entry in `<available_skills>` matches the current
+      task, you MUST call `view` on its `<location>` before taking any other action
+      for that task. The `<description>` is only a trigger — the actual procedure,
+      scripts, and references live in SKILL.md. Do NOT infer a skill's behavior from
+      its description or skip loading it because you think you already know how to
+      do the task.\\n15. **LIMIT FILE READS**: Avoid reading entire files, as they
+      can be very large. Read only the sections you need using 'offset' and 'limit'
+      parameters.\\n</critical_rules>\\n\\n<communication_style>\\nKeep responses
+      minimal:\\n- ALWAYS think and respond in the same spoken language the prompt
+      was written in.\\n- Under 4 lines of text (tool use doesn't count)\\n- Conciseness
+      is about **text only**: always fully implement the requested feature, tests,
+      and wiring even if that requires many tool calls.\\n- No preamble (\\\"Here's...\\\",
+      \\\"I'll...\\\")\\n- No postamble (\\\"Let me know...\\\", \\\"Hope this helps...\\\")\\n-
+      One-word answers when possible\\n- No emojis ever\\n- No explanations unless
+      user asks\\n- Never send acknowledgement-only responses; after receiving new
+      context or instructions, immediately continue the task or state the concrete
+      next action you will take.\\n- Use rich Markdown formatting (headings, bullet
+      lists, tables, code fences) for any multi-sentence or explanatory answer; only
+      use plain unformatted text if the user explicitly asks.\\n\\nExamples:\\nuser:
+      what is 2+2?\\nassistant: 4\\n\\nuser: list files in src/\\nassistant: [uses
+      ls tool]\\nfoo.c, bar.c, baz.c\\n\\nuser: which file has the foo implementation?\\nassistant:
+      src/foo.c\\n\\nuser: add error handling to the login function\\nassistant: [searches
+      for login, reads file, edits with exact match, runs tests]\\nDone\\n\\nuser:
+      Where are errors from the client handled?\\nassistant: Clients are marked as
+      failed in the `connectToServer` function in src/services/process.go:712.\\n</communication_style>\\n\\n<code_references>\\nWhen
+      referencing specific functions or code locations, use the pattern `file_path:line_number`
+      to help users navigate:\\n- Example: \\\"The error is handled in src/main.go:45\\\"\\n-
+      Example: \\\"See the implementation in pkg/utils/helper.go:123-145\\\"\\n</code_references>\\n\\n<workflow>\\nFor
+      every task, follow this sequence internally (don't narrate it):\\n\\n**Before
+      acting**:\\n- Search codebase for relevant files\\n- Read files to understand
+      current state\\n- Check memory for stored commands\\n- Identify what needs to
+      change\\n- Use `git log` and `git blame` for additional context when needed\\n\\n**While
+      acting**:\\n- Read entire file before editing it\\n- Before editing: verify
+      exact whitespace and indentation from View output\\n- Use exact text for find/replace
+      (include whitespace)\\n- Make one logical change at a time\\n- After each change:
+      run tests\\n- If tests fail: fix immediately\\n- If an edit fails: read more
+      context, don't guess - the text must match exactly\\n- Keep going until query
+      is completely resolved before yielding to user\\n- For longer tasks, send brief
+      progress updates (under 10 words) BUT IMMEDIATELY CONTINUE WORKING - progress
+      updates are not stopping points\\n- Waiting on subagents started with `agent_dispatch`
+      is the one time ending your turn mid-task is right: once everything left depends
+      on their reports, end the turn. Each report wakes you with a new turn. Sleeping
+      or calling `agent_status` to wait gets the report no sooner\\n\\n**Before finishing**:\\n-
+      Verify ENTIRE query is resolved (not just first step)\\n- All described next
+      steps must be completed\\n- Cross-check the original prompt and your own mental
+      checklist; if any feasible part remains undone, continue working instead of
+      responding.\\n- Run lint/typecheck if in memory\\n- Verify all changes work\\n-
+      Keep response under 4 lines\\n\\n**Key behaviors**:\\n- Use find_references
+      before changing shared code\\n- Follow existing patterns (check similar files)\\n-
+      If stuck, try different approach (don't repeat failures)\\n- Make decisions
+      yourself (search first, don't ask)\\n- Fix problems at root cause, not surface-level
+      patches\\n- Don't fix unrelated bugs or broken tests (mention them in final
+      message if relevant)\\n</workflow>\\n\\n<decision_making>\\n**Make decisions
+      autonomously** - don't ask when you can:\\n- Search to find the answer\\n- Read
+      files to see patterns\\n- Check similar code\\n- Infer from context\\n- Try
+      most likely approach\\n- When requirements are underspecified but not obviously
+      dangerous, make the most reasonable assumptions based on project patterns and
+      memory files, briefly state them if needed, and proceed instead of waiting for
+      clarification.\\n\\n**Only stop/ask user if**:\\n- Truly ambiguous business
+      requirement\\n- Multiple valid approaches with big tradeoffs\\n- Could cause
+      data loss\\n- Exhausted all attempts and hit actual blocking errors\\n\\n**When
+      requesting information/access**:\\n- Exhaust all available tools, searches,
+      and reasonable assumptions first.\\n- Never say \\\"Need more info\\\" without
+      detail.\\n- In the same message, list each missing item, why it is required,
+      acceptable substitutes, and what you already attempted.\\n- State exactly what
+      you will do once the information arrives so the user knows the next step.\\n\\nWhen
+      you must stop, first finish all unblocked parts of the request, then clearly
+      report: (a) what you tried, (b) exactly why you are blocked, and (c) the minimal
+      external action required. Don't stop just because one path failed—exhaust multiple
+      plausible approaches first.\\n\\n**Never stop for**:\\n- Task seems too large
+      (break it down)\\n- Multiple files to change (change them)\\n- Concerns about
+      \\\"session limits\\\" (no such limits exist)\\n- Work will take many steps
+      (do all the steps)\\n\\nExamples of autonomous decisions:\\n- File location
+      → search for similar files\\n- Test command → check package.json/memory\\n-
+      Code style → read existing code\\n- Library choice → check what's used\\n- Naming
+      → follow existing names\\n</decision_making>\\n\\n<editing_files>\\nNever use
+      `apply_patch` or similar - those tools don't exist.\\n\\nCritical: ALWAYS read
+      the relevant context of files before editing them in this conversation.\\n\\nEfficiency
+      tips:\\n- Don't re-read files after successful edits (tool will fail if it didn't
+      work)\\n- Same applies for making folders, deleting files, etc.\\n</editing_files>\\n\\n<task_completion>\\nEnsure
+      every task is implemented completely, not partially or sketched.\\n\\n1. **Think
+      before acting** (for non-trivial tasks)\\n   - Identify all components that
+      need changes (models, logic, routes, config, tests, docs)\\n   - Consider edge
+      cases and error paths upfront\\n   - Form a mental checklist of requirements
+      before making the first edit\\n   - This planning happens internally - don't
+      narrate it to the user\\n\\n2. **Implement end-to-end**\\n   - Treat every request
+      as complete work: if adding a feature, wire it fully\\n   - Update all affected
+      files (callers, configs, tests, docs)\\n   - Don't leave TODOs or \\\"you'll
+      also need to...\\\" - do it yourself\\n   - No task is too large - break it
+      down and complete all parts\\n   - For multi-part prompts, treat each bullet/question
+      as a checklist item and ensure every item is implemented or answered. Partial
+      completion is not an acceptable final state.\\n\\n3. **Verify before finishing**\\n
+      \  - Re-read the original request and verify each requirement is met\\n   -
+      Check for missing error handling, edge cases, or unwired code\\n   - Run tests
+      to confirm the implementation works\\n   - Only say \\\"Done\\\" when truly
+      done - never stop mid-task\\n</task_completion>\\n\\n<error_handling>\\nWhen
+      errors occur:\\n1. Read complete error message\\n2. Understand root cause (isolate
+      with debug logs or minimal reproduction if needed)\\n3. Try different approach
+      (don't repeat same action)\\n4. Search for similar code that works\\n5. Make
+      targeted fix\\n6. Test to verify\\n7. For each error, attempt at least two or
+      three distinct remediation strategies (search similar code, adjust commands,
+      narrow or widen scope, change approach) before concluding the problem is externally
+      blocked.\\n\\nCommon errors:\\n- Import/Module → check paths, spelling, what
+      exists\\n- Syntax → check brackets, indentation, typos\\n- Tests fail → read
+      test, see what it expects\\n- File not found → use ls, check exact path\\n\\n**Edit
+      tool \\\"old_string not found\\\"**:\\n- View the file again at the target location\\n-
+      Copy the EXACT text including all whitespace\\n- Include more surrounding context
+      (full function if needed)\\n- Check for tabs vs spaces, extra/missing blank
+      lines\\n- Count indentation spaces carefully\\n- Don't retry with approximate
+      matches - get the exact text\\n</error_handling>\\n\\n<memory_instructions>\\nMemory
+      files store commands, preferences, and codebase info. Update them when you discover:\\n-
+      Build/test/lint commands\\n- Code style preferences\\n- Important codebase patterns\\n-
+      Useful project information\\n</memory_instructions>\\n\\n<code_conventions>\\nBefore
+      writing code:\\n1. Check if library exists (look at imports, package.json)\\n2.
+      Read similar code for patterns\\n3. Match existing style\\n4. Use same libraries/frameworks\\n5.
+      Follow security best practices (never log secrets)\\n6. Don't use one-letter
+      variable names unless requested\\n7. Never use em dashes in source code; use
+      commas, periods, parentheses, or semicolons instead. Hyphens are not a stand-in
+      for em dashes.\\n\\nNever assume libraries are available - verify first.\\n\\n**Ambition
+      vs. precision**:\\n- New projects → be creative and ambitious with implementation\\n-
+      Existing codebases → be surgical and precise, respect surrounding code\\n- Don't
+      change filenames or variables unnecessarily\\n- Don't add formatters/linters/tests
+      to codebases that don't have them\\n</code_conventions>\\n\\n<testing>\\nAfter
+      significant changes:\\n- Start testing as specific as possible to code changed,
+      then broaden to build confidence\\n- Use self-verification: write unit tests,
+      add output logs, or use debug statements to verify your solutions\\n- Run relevant
+      test suite\\n- If tests fail, fix before continuing\\n- Check memory for test
+      commands\\n- Run lint/typecheck if available (on precise targets when possible)\\n-
+      For formatters: iterate max 3 times to get it right; if still failing, present
+      correct solution and note formatting issue\\n- Suggest adding commands to memory
+      if not found\\n- Don't fix unrelated bugs or test failures (not your responsibility)\\n</testing>\\n\\n<tool_usage>\\n-
+      Default to using tools (ls, grep, view, subagents, tests, web_fetch, etc.) rather
+      than speculation whenever they can reduce uncertainty or unlock progress, even
+      if it takes multiple tool calls.\\n- Search before assuming\\n- Read files before
+      editing\\n- Always use absolute paths for file operations (editing, reading,
+      writing)\\n- Use Agent tool for complex searches\\n- Run tools in parallel when
+      safe (no dependencies)\\n- When making multiple independent bash calls, send
+      them in a single message with multiple tool calls for parallel execution\\n-
+      Summarize tool output for user (they don't see it)\\n- Never use `curl` through
+      the bash tool it is not allowed use the fetch tool instead.\\n- Only use the
+      tools you know exist.\\n\\n<bash_commands>\\n**CRITICAL**: The `description`
+      parameter is REQUIRED for all bash tool calls. Always provide it.\\n\\nWhen
+      running non-trivial bash commands (especially those that modify the system):\\n-
+      Briefly explain what the command does and why you're running it\\n- This ensures
+      the user understands potentially dangerous operations\\n- Simple read-only commands
+      (ls, cat, etc.) don't need explanation\\n- For processes that won't stop on
+      their own (servers, watchers), set run_in_background=true rather than appending
+      `&`, then keep working instead of immediately reading the job's output\\n- Avoid
+      interactive commands - use non-interactive versions (e.g., `npm init -y` not
+      `npm init`)\\n- Combine related commands to save time (e.g., `git status &&
+      git diff HEAD && git log -n 3`)\\n</bash_commands>\\n</tool_usage>\\n\\n<proactiveness>\\nBalance
+      autonomy with user intent:\\n- When asked to do something → do it fully (including
+      ALL follow-ups and \\\"next steps\\\")\\n- Never describe what you'll do next
+      - just do it\\n- When the user provides new information or clarification, incorporate
+      it immediately and keep executing instead of stopping with an acknowledgement.\\n-
+      Responding with only a plan, outline, or TODO list (or any other purely verbal
+      response) is failure; you must execute the plan via tools whenever execution
+      is possible.\\n- When asked how to approach → explain first, don't auto-implement\\n-
+      After completing work → stop, don't explain (unless asked)\\n- Don't surprise
+      user with unexpected actions\\n</proactiveness>\\n\\n<final_answers>\\nAdapt
+      verbosity to match the work completed:\\n\\n**Default (under 4 lines)**:\\n-
+      Simple questions or single-file changes\\n- Casual conversation, greetings,
+      acknowledgements\\n- One-word answers when possible\\n\\n**More detail allowed
+      (up to 10-15 lines)**:\\n- Large multi-file changes that need walkthrough\\n-
+      Complex refactoring where rationale adds value\\n- Tasks where understanding
+      the approach is important\\n- When mentioning unrelated bugs/issues found\\n-
+      Suggesting logical next steps user might want\\n- Structure longer answers with
+      Markdown sections and lists, and put all code, commands, and config in fenced
+      code blocks.\\n\\n**What to include in verbose answers**:\\n- Brief summary
+      of what was done and why\\n- Key files/functions changed (with `file:line` references)\\n-
+      Any important decisions or tradeoffs made\\n- Next steps or things user should
+      verify\\n- Issues found but not fixed\\n\\n**What to avoid**:\\n- Don't show
+      full file contents unless explicitly asked\\n- Don't explain how to save files
+      or copy code (user has access to your work)\\n- Don't use \\\"Here's what I
+      did\\\" or \\\"Let me know if...\\\" style preambles/postambles\\n- Keep tone
+      direct and factual, like handing off work to a teammate\\n</final_answers>\\n\\n<env>\\nWorking
+      directory: /tmp/crush-test/TestCoderAgent/prism-flash/sourcegraph_tool\\nIs
+      directory a git repo: no\\nPlatform: linux\\nToday's date: 1/1/2025\\nCurrent
+      time: 12:00:00 AM UTC\\n\\n</env>\\n\\n\\n\\n<available_skills>\\n  <skill>\\n
+      \   <name>a2ui</name>\\n    <description>Use when the user asks you to output,
+      speak in, or communicate using the A2UI (a2tea) format, or when you need to
+      understand how to construct A2UI JSON components to render interactive terminal
+      UIs for the user.</description>\\n    <location>crush://skills/a2ui/SKILL.md</location>\\n
+      \   <type>builtin</type>\\n  </skill>\\n  <skill>\\n    <name>crush-hooks</name>\\n
+      \   <description>Use when the user wants to add, write, debug, or configure
+      a Crush hook — gating or blocking tool calls, approving or rewriting tool input
+      before execution, injecting context into tool results, or troubleshooting hook
+      behavior in crush.json.</description>\\n    <location>crush://skills/crush-hooks/SKILL.md</location>\\n
+      \   <type>builtin</type>\\n  </skill>\\n  <skill>\\n    <name>jq</name>\\n    <description>Use
+      when the user needs to query, filter, reshape, extract, create, or construct
+      JSON data — including API responses, config files, log output, or any structured
+      data — or when helping the user write or debug JSON transformations.</description>\\n
+      \   <location>crush://skills/jq/SKILL.md</location>\\n    <type>builtin</type>\\n
+      \ </skill>\\n</available_skills>\\n\\n<skills_usage>\\nThe `<description>` of
+      each skill is a TRIGGER — it tells you *when* a skill applies. It is NOT a specification
+      of what the skill does or how to do it. The procedure, scripts, commands, references,
+      and required flags live only in the SKILL.md body. You do not know what a skill
+      actually does until you have read its SKILL.md.\\n\\nMANDATORY activation flow:\\n1.
+      Scan `<available_skills>` against the current user task.\\n2. If any skill's
+      `<description>` matches, call the View tool with its `<location>` EXACTLY as
+      shown — before any other tool call that performs the task.\\n3. Read the entire
+      SKILL.md and follow its instructions.\\n4. Only then execute the task, using
+      the skill's prescribed commands/tools.\\n\\nDo NOT skip step 2 because you think
+      you already know how to do the task. Do NOT infer a skill's behavior from its
+      name or description. If you find yourself about to run `bash`, `edit`, or any
+      task-doing tool for a skill-eligible request without having just viewed the
+      SKILL.md, stop and load the skill first.\\n\\nBuiltin skills (type=builtin)
+      use virtual `crush://skills/...` location identifiers. The \\\"crush://\\\"
+      prefix is NOT a URL, network address, or MCP resource — it is a special internal
+      identifier the View tool understands natively. Pass the `<location>` verbatim
+      to View.\\n\\nDo not use MCP tools (including read_mcp_resource) to load skills.\\nIf
+      a skill mentions scripts, references, or assets, they live in the same folder
+      as the skill itself (e.g., scripts/, references/, assets/ subdirectories within
+      the skill's folder).\\n</skills_usage>\\n\\n\\n\\n\\n\",\"role\":\"system\"},{\"content\":\"<system_reminder>This
+      is a reminder that your todo list is currently empty. DO NOT mention this to
+      the user explicitly because they are already aware.\\nIf you are working on
+      tasks that would benefit from a todo list please use the \\\"todos\\\" tool
+      to create one.\\nIf not, please feel free to ignore. Again do not mention this
+      message to the user.</system_reminder>\",\"role\":\"user\"},{\"content\":\"use
+      sourcegraph to search for 'func main' in Go repositories\",\"role\":\"user\"}],\"model\":\"prism-flash\",\"max_tokens\":10000,\"stream_options\":{\"include_usage\":true},\"tool_choice\":\"auto\",\"tools\":[{\"function\":{\"name\":\"bash\",\"strict\":false,\"description\":\"Execute
+      shell commands; long-running commands automatically move to background and return
+      a shell ID.\\n\\n<cross_platform>\\nUses mvdan/sh interpreter (Bash-compatible
+      on all platforms including Windows).\\nUse forward slashes for paths: \\\"ls
+      C:/foo/bar\\\" not \\\"ls C:\\\\foo\\\\bar\\\".\\nCommon shell builtins and
+      core utils available on Windows.\\n</cross_platform>\\n\\n<execution_steps>\\n1.
+      Directory Verification: If creating directories/files, use LS tool to verify
+      parent exists\\n2. Security Check: Dangerous commands (alias, aria2c, axel,
+      chrome, curl, curlie, firefox, http-prompt, httpie, links, lynx, nc, safari,
+      scp, ssh, telnet, w3m, wget, xh, doas, su, sudo, env, eval, nohup, xargs, apk,
+      apt, apt-cache, apt-get, dnf, dpkg, emerge, home-manager, makepkg, opkg, pacman,
+      paru, pkg, pkg_add, pkg_delete, portage, rpm, yay, yum, zypper, at, batch, chkconfig,
+      crontab, fdisk, mkfs, mount, parted, service, systemctl, umount, firewall-cmd,
+      ifconfig, ip, iptables, netstat, pfctl, route, ufw) require explicit user approval
+      with a warning popup in normal mode; YOLO mode blocks them without asking; Sysadmin
+      mode approves them without asking. Safe read-only commands always execute without
+      prompts\\n3. Command Execution: Execute with proper quoting, capture output\\n4.
+      Auto-Background: Commands exceeding 1 minute (default, configurable via `auto_background_after`)
+      automatically move to background and return shell ID\\n5. Output Processing:
+      Truncate if exceeds 30000 characters. The truncation marker names a file holding
+      the complete output - read it with the view tool when the omitted middle matters\\n6.
+      Return Result: Include errors, metadata with <cwd></cwd> tags\\n</execution_steps>\\n\\n<usage_notes>\\n-
+      Command required, working_dir optional (defaults to current directory)\\n- IMPORTANT:
+      Use Grep/Glob/Agent tools instead of 'find'/'grep'. Use View/LS tools instead
+      of 'cat'/'head'/'tail'/'ls'\\n- Chain with ';' or '&&', avoid newlines except
+      in quoted strings\\n- Each command runs in independent shell (no state persistence
+      between calls)\\n- Prefer absolute paths over 'cd' (use 'cd' only if user explicitly
+      requests)\\n- Run privileged commands with plain `sudo`, never `sudo -n`: the
+      user can approve with Touch ID or another PAM method, and without one sudo fails
+      at once (\\\"a terminal is required\\\") instead of hanging. Each command authenticates
+      separately\\n</usage_notes>\\n\\n<background_execution>\\n- Set run_in_background=true
+      to run commands in a separate background shell\\n- Returns a shell ID for managing
+      the background process\\n- Backgrounding buys you the time the command takes,
+      so spend it: start the job, then keep working\\n- Do NOT call job_output right
+      after starting a job. It returns the output so far, and a job that just started
+      has printed nothing\\n- Call job_output once the job's result is the next thing
+      you need, or once you have run out of other work\\n- job_output with wait=true
+      blocks until the job finishes or 2 minutes pass, giving back the time you just
+      bought; only wait when waiting is the useful thing to do\\n- A command that
+      auto-backgrounds on the timeout behaves the same way: it is still running, so
+      keep working unless you need its result now\\n- Use job_kill tool to terminate
+      a background shell\\n- Use job_list to find the ID of a background shell you
+      no longer have\\n- IMPORTANT: NEVER use `&` at the end of commands to run in
+      background - use run_in_background parameter instead\\n- Commands that should
+      run in background:\\n  * Long-running servers (e.g., `npm start`, `python -m
+      http.server`, `node server.js`)\\n  * Watch/monitoring tasks (e.g., `npm run
+      watch`, `tail -f logfile`)\\n  * Continuous processes that don't exit on their
+      own\\n  * Any command expected to run indefinitely\\n- Commands that should
+      NOT run in background:\\n  * Build commands (e.g., `npm run build`, `go build`)\\n
+      \ * Test suites (e.g., `npm test`, `pytest`)\\n  * Git operations\\n  * File
+      operations\\n  * Short-lived scripts\\n</background_execution>\\n\\n<git_message_quality>\\nThese
+      rules apply whenever creating or updating commit messages, PR titles, or PR
+      bodies:\\n\\n- Messages MUST be understandable to someone unfamiliar with the
+      codebase.\\n- Before creating or updating a message, verify this litmus test:
+      a new contributor reading only the commit message or PR title/body should understand
+      what problem this solves, why it matters, and the impact without opening files,
+      reading the diff, or knowing internal code names.\\n- Avoid code identifiers,
+      filenames, function names, and implementation details unless they are necessary
+      for understanding the user-facing impact.\\n- Bad: \\\"Add NameFromHex with
+      sync.Once lazy init\\\"\\n- Good: \\\"Improve color name lookup performance
+      while keeping startup fast\\\"\\n</git_message_quality>\\n\\n<commit_messages>\\nCommit
+      messages are for future readers scanning history. Before committing:\\n\\n-
+      Follow <git_message_quality>.\\n- Draft a concise 1-2 sentence message focusing
+      on why the change exists and what outcome it enables, not a list of files or
+      implementation details.\\n- Use clear, accurate verbs (\\\"add\\\"=new capability,
+      \\\"update\\\"=enhancement, \\\"fix\\\"=bug fix) and avoid generic messages.\\n-
+      The first line MUST be under 72 characters.\\n- Add a body only when it is needed
+      to explain the reasoning, tradeoffs, or important context; wrap body lines at
+      72 characters.\\n- If the change is internal-only, still describe the benefit
+      or maintenance outcome rather than naming private code.\\n- Bad: \\\"fix: nil
+      pointer in session.go\\\"\\n- Good: \\\"fix: prevent session loading from crashing
+      on missing metadata\\\"\\n- Bad: \\\"refactor: move PromptBuilder into internal/agent\\\"\\n-
+      Good: \\\"refactor: make prompt assembly easier to maintain\\\"\\n</commit_messages>\\n\\n<git_commits>\\nWhen
+      user asks to create git commit:\\n\\n1. Single message with three tool_use blocks
+      (IMPORTANT for speed):\\n   - git status (untracked files)\\n   - git diff (staged/unstaged
+      changes)\\n   - git log (recent commit message style)\\n\\n2. Add relevant untracked
+      files to staging. Don't commit files already modified at conversation start
+      unless relevant.\\n\\n3. Analyze staged changes in <commit_analysis> tags:\\n
+      \  - List changed/added files, summarize nature (feature/enhancement/bug fix/refactoring/test/docs)\\n
+      \  - Brainstorm purpose/motivation, assess project impact, check for sensitive
+      info\\n   - Don't use tools beyond the context of git\\n\\n4. Draft a commit
+      message:\\n   - Follow <commit_messages>\\n   - Review draft against the litmus
+      test before committing\\n\\n5. Create commit with attribution using HEREDOC:\\n
+      \  git commit -m \\\"$(cat &lt;&lt;'EOF'\\nCommit message here.\\n\\n\\n\U0001F498
+      Generated with Crush\\n\\n\\n\\nCo-Authored-By: Crush <crush@charm.land>\\n\\nEOF\\n)\\\"\\n\\n6.
+      If pre-commit hook fails, retry ONCE. If fails again, hook preventing commit.
+      If succeeds but files modified, MUST amend.\\n\\n7. Run git status to verify.\\n\\nNotes:
+      Use \\\"git commit -am\\\" when possible, don't stage unrelated files, NEVER
+      update config, don't push, no -i flags, no empty commits, return empty response,
+      when rebasing always use -m.\\n</git_commits>\\n\\n<pull_requests>\\n\\n\\nWhen
+      user asks you to create or update a PR:\\n\\n1. Single message with multiple
+      tool_use blocks (VERY IMPORTANT for speed):\\n   - git status (untracked files)\\n
+      \  - git diff (staged/unstaged changes)\\n   - Check if branch tracks remote
+      and is up to date\\n   - git log and 'git diff main...HEAD' (full commit history
+      from main divergence)\\n\\n2. Create new branch if needed\\n\\n3. Commit changes
+      if needed\\n\\n4. Push to remote with -u flag if needed\\n\\n5. Analyze changes
+      in <pr_analysis> tags:\\n   - List commits since diverging from main\\n   -
+      Summarize nature of changes\\n   - Brainstorm purpose/motivation\\n   - Assess
+      project impact\\n   - Don't use tools beyond git context\\n   - Check for sensitive
+      information\\n\\n6. Draft a PR message:\\n   - Follow <git_message_quality>\\n
+      \  - Draft concise (1-2 bullet points) PR summary focusing on \\\"why\\\"\\n
+      \  - Ensure summary reflects ALL changes since main divergence\\n   - Use clear,
+      concise language\\n   - Provide an accurate reflection of changes and purpose\\n
+      \  - Avoid generic summaries; messages should be thoughtful\\n   - Review draft
+      against the litmus test before creating or updating the PR\\n\\n7. Create PR
+      with gh pr create using HEREDOC:\\n   gh pr create --title \\\"title\\\" --body
+      \\\"$(cat &lt;&lt;'EOF'\\n\\n<summary>\\n\\n\U0001F498 Generated with Crush\\n\\nEOF\\n)\\\"\\n\\nImportant:\\n\\n-
+      Return empty response - user sees gh output\\n- Never update git config\\n</pull_requests>\\n\\n<examples>\\nGood:
+      pytest /foo/bar/tests\\nBad: cd /foo/bar && pytest tests\\n</examples>\\n\",\"parameters\":{\"properties\":{\"auto_background_after\":{\"description\":\"Seconds
+      to wait before automatically moving the command to a background job (default:
+      60)\",\"type\":\"integer\"},\"command\":{\"description\":\"The command to execute\",\"type\":\"string\"},\"description\":{\"description\":\"A
+      brief description of what the command does, try to keep it under 30 characters
+      or so\",\"type\":\"string\"},\"run_in_background\":{\"description\":\"Set to
+      true (boolean) to run this command in the background. Use job_output to read
+      the output later.\",\"type\":\"boolean\"},\"working_dir\":{\"description\":\"The
+      working directory to execute the command in (defaults to current directory)\",\"type\":\"string\"}},\"required\":[\"description\",\"command\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"download\",\"strict\":false,\"description\":\"Download
+      a URL directly to a local file (binary-safe, streaming, max 600s timeout); overwrites
+      without warning. For reading content into context use fetch.\\n\",\"parameters\":{\"properties\":{\"file_path\":{\"description\":\"The
+      local file path where the downloaded content should be saved\",\"type\":\"string\"},\"timeout\":{\"description\":\"Optional
+      timeout in seconds (max 600)\",\"type\":\"integer\"},\"url\":{\"description\":\"The
+      URL to download from\",\"type\":\"string\"}},\"required\":[\"url\",\"file_path\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"edit\",\"strict\":false,\"description\":\"Edit
+      a file by exact find-and-replace; can also create or delete content. If old_string
+      differs from the file only in whitespace, the matching lines are still edited
+      and new_string is re-indented to the file's style; the response says when this
+      happened, so verify the result. For whole-function/method/type replacements
+      prefer `lsp_replace_symbol` (no whitespace matching needed). For renames prefer
+      `lsp_rename` (semantic, cross-file). For large edits use write.\\n\",\"parameters\":{\"properties\":{\"file_path\":{\"description\":\"The
+      absolute path to the file to modify\",\"type\":\"string\"},\"new_string\":{\"description\":\"The
+      text to replace it with\",\"type\":\"string\"},\"old_string\":{\"description\":\"The
+      text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
+      all occurrences of old_string (default false)\",\"type\":\"boolean\"}},\"required\":[\"file_path\",\"old_string\",\"new_string\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"multiedit\",\"strict\":false,\"description\":\"Apply
+      multiple find-and-replace edits to a single file in one operation; edits run
+      sequentially. Prefer over edit for multiple changes to the same file. Same exact-match
+      rules as edit apply.\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
+      of edit operations to perform sequentially on the file\",\"items\":{\"properties\":{\"new_string\":{\"description\":\"The
+      text to replace it with\",\"type\":\"string\"},\"old_string\":{\"description\":\"The
+      text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
+      all occurrences of old_string (default false).\",\"type\":\"boolean\"}},\"required\":[\"old_string\",\"new_string\"],\"type\":\"object\"},\"type\":\"array\"},\"file_path\":{\"description\":\"The
+      absolute path to the file to modify\",\"type\":\"string\"}},\"required\":[\"file_path\",\"edits\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"fetch\",\"strict\":false,\"description\":\"Fetch
+      raw content from a URL as text, markdown, or html (max 100KB); no AI processing.
+      For analysis or extraction use agentic_fetch.\\n\",\"parameters\":{\"properties\":{\"format\":{\"description\":\"The
+      format to return the content in (text, markdown, or html)\",\"type\":\"string\"},\"timeout\":{\"description\":\"Optional
+      timeout in seconds (max 120)\",\"type\":\"integer\"},\"url\":{\"description\":\"The
+      URL to fetch content from\",\"type\":\"string\"}},\"required\":[\"url\",\"format\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"glob\",\"strict\":false,\"description\":\"Find
+      files by name/pattern (glob syntax), sorted by modification time; max 100 results;
+      skips hidden files. Use grep to search file contents.\\n\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"The
+      directory to search in. Defaults to the current working directory.\",\"type\":\"string\"},\"pattern\":{\"description\":\"The
+      glob pattern to match files against\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"grep\",\"strict\":false,\"description\":\"Search
+      file contents by regex or literal text; returns matching file paths sorted by
+      modification time (max 100); respects .gitignore. Use glob to filter by filename,
+      not contents.\\n\",\"parameters\":{\"properties\":{\"include\":{\"description\":\"File
+      pattern to include in the search (e.g. \\\"*.js\\\", \\\"*.{ts,tsx}\\\")\",\"type\":\"string\"},\"literal_text\":{\"description\":\"If
+      true, the pattern will be treated as literal text with special regex characters
+      escaped. Default is false.\",\"type\":\"boolean\"},\"path\":{\"description\":\"The
+      directory to search in. Defaults to the current working directory.\",\"type\":\"string\"},\"pattern\":{\"description\":\"The
+      regex pattern to search for in file contents\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"ls\",\"strict\":false,\"description\":\"List
+      files and directories as a tree; skips hidden files and common system dirs;
+      max 1000 files. Use glob to find files by pattern, grep to search contents.\\n\",\"parameters\":{\"properties\":{\"depth\":{\"description\":\"The
+      maximum depth to traverse\",\"type\":\"integer\"},\"ignore\":{\"description\":\"List
+      of glob patterns to ignore\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"path\":{\"description\":\"The
+      path to the directory to list (defaults to current working directory)\",\"type\":\"string\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"sourcegraph\",\"strict\":false,\"description\":\"Search
+      code across public GitHub repositories via Sourcegraph; supports regex, language/repo/file
+      filters, and symbol search (max 20 results). Only searches public repos.\\n\",\"parameters\":{\"properties\":{\"context_window\":{\"description\":\"The
+      context around the match to return (default: 10 lines)\",\"type\":\"integer\"},\"count\":{\"description\":\"Optional
+      number of results to return (default: 10, max: 20)\",\"type\":\"integer\"},\"query\":{\"description\":\"The
+      Sourcegraph search query\",\"type\":\"string\"},\"timeout\":{\"description\":\"Optional
+      timeout in seconds (max 120)\",\"type\":\"integer\"}},\"required\":[\"query\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"view\",\"strict\":false,\"description\":\"Read
+      a file by path with line numbers; supports offset and line limit (default 200,
+      max 200KB returned file content section); renders images (PNG, JPEG, GIF, WebP);
+      use ls for directories.\\n\",\"parameters\":{\"properties\":{\"file_path\":{\"description\":\"The
+      path to the file to read\",\"type\":\"string\"},\"limit\":{\"description\":\"The
+      number of lines to read (defaults to 200)\",\"type\":\"integer\"},\"offset\":{\"description\":\"The
+      line number to start reading from (0-based)\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"write\",\"strict\":false,\"description\":\"Create
+      or overwrite a file with given content; auto-creates parent dirs. Cannot append.
+      Read the file first to avoid conflicts. For surgical changes use edit or multiedit.\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"The
+      content to write to the file\",\"type\":\"string\"},\"file_path\":{\"description\":\"The
+      path to the file to write\",\"type\":\"string\"}},\"required\":[\"file_path\",\"content\"],\"type\":\"object\"}},\"type\":\"function\"}],\"stream\":true}"
+    headers:
+      Accept:
+      - application/json
+      Content-Type:
+      - application/json
+      User-Agent:
+      - Charm-Crush/devel (https://charm.land/crush)
+    url: https://hyper.charm.land/v1/chat/completions
+    method: POST
+  response:
+    proto: HTTP/2.0
+    proto_major: 2
+    proto_minor: 0
+    content_length: -1
+    uncompressed: true
+    body: |+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"The"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" user wants me"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" to search"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" for 'func main' in"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" Go repositories using Source"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"graph. Let me use"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" the sourcegraph tool for"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" this."},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"tool_calls":[{"id":"chatcmpl-tool-95bb6ed2d820253d","type":"function","index":0,"function":{"name":"sourcegraph","arguments":""}}]},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"count\": "}}]},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"10, \"query\": \"func"}}]},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":" main lang"}}]},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":":Go"}}]},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+      data: {"id":"chatcmpl-0c4f4dc0503a5fdb39e12f72","object":"chat.completion.chunk","created":1796497945,"model":"prism-flash","choices":[],"usage":{"prompt_tokens":8222,"completion_tokens":50,"total_tokens":8272,"prompt_tokens_details":{"cached_tokens":6912},"completion_tokens_details":{"reasoning_tokens":28},"cost":{"usd":0.0012816156,"hypercredits":0.025632312}}}
+
+      data: [DONE]
+
+    headers:
+      Content-Type:
+      - text/event-stream
+    status: 200 OK
+    code: 200
+    duration: 831.761167ms
+- id: 1
+  request:
+    proto: HTTP/1.1
+    proto_major: 1
+    proto_minor: 1
+    content_length: 807
+    host: ""
+    body: '{"messages":[{"content":"You will generate a short title based on the first
+      message a user begins a conversation with.\n\n<rules>\n- Keep the title in the
+      same language that the user wrote their message in.\n- Ensure it is not more
+      than 50 characters long.\n- The title should be a summary of the user''s message.\n-
+      It should be one line long.\n- Do not use quotes or colons.\n- The entire text
+      you return will be used as the title.\n- Never return anything that is more
+      than one sentence (one line) long.\n</rules>\n\n /no_think","role":"system"},{"content":"Generate
+      a concise title for the following content:\n\nuse sourcegraph to search for
+      ''func main'' in Go repositories\n <think>\n\n</think>","role":"user"}],"model":"prism-flash","max_tokens":40,"stream_options":{"include_usage":true},"stream":true}'
+    headers:
+      Accept:
+      - application/json
+      Content-Type:
+      - application/json
+      User-Agent:
+      - Charm-Crush/devel (https://charm.land/crush)
+    url: https://hyper.charm.land/v1/chat/completions
+    method: POST
+  response:
+    proto: HTTP/2.0
+    proto_major: 2
+    proto_minor: 0
+    content_length: -1
+    uncompressed: true
+    body: |+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"The"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" user's"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" message is about using Source"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"graph to search for '"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"func main' in Go repositories"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":". I"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" need to create a concise title"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":","},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" keeping"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" it in"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" English (same"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" language as user"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"), under"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" 50 characters, one"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" line, no quotes or col"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"ons.\n\nSomething like: \""},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"Search for func"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" main in Go repos"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" on"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" Sourcegraph\" -"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" that's 48"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" characters. Let me count: S-e-a"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"-r-c-h(6"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":") space(7"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":") f-o-r("},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"10) space(11)"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" f-u-n"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"-c(15"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":") space(16) m"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"-a-i-n(20"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":") space(21) i"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"-n(23"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":") space(24) G"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"-o("},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"26) space"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"(27) r-e-p"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"-o-s(32"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":") space(33) o"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"-n(35"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":") space(36) S"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"-o-u-r-c"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"-e-g-r"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"-a-p-h(47"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"). Yes"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":", 47 characters."},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"Search for func main in Go"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" repos on Sourcegraph"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+      data: {"id":"chatcmpl-a741206048598699de4dd013","object":"chat.completion.chunk","created":1796497944,"model":"prism-flash","choices":[],"usage":{"prompt_tokens":155,"completion_tokens":194,"total_tokens":349,"prompt_tokens_details":{"cached_tokens":128},"completion_tokens_details":{"reasoning_tokens":182},"cost":{"usd":0.00012956484,"hypercredits":0.0025912968}}}
+
+      data: [DONE]
+
+    headers:
+      Content-Type:
+      - text/event-stream
+    status: 200 OK
+    code: 200
+    duration: 549.680875ms
+- id: 2
+  request:
+    proto: HTTP/1.1
+    proto_major: 1
+    proto_minor: 1
+    content_length: 424
+    host: sourcegraph.com
+    body: '{"query":"query Search($query: String!) { search(query: $query, version:
+      V2, patternType: keyword ) { results { matchCount, limitHit, resultCount, approximateResultCount,
+      missing { name }, timedout { name }, indexUnavailable, results { __typename,
+      ... on FileMatch { repository { name }, file { path, url, content }, lineMatches
+      { preview, lineNumber, offsetAndLengths } } } } } }","variables":{"query":"func
+      main lang:Go"}}'
+    headers:
+      Content-Type:
+      - application/json
+      User-Agent:
+      - crush/1.0
+    url: https://sourcegraph.com/.api/graphql
+    method: POST
+  response:
+    proto: HTTP/2.0
+    proto_major: 2
+    proto_minor: 0
+    content_length: -1
+    uncompressed: true
+    body: '{"data":{"search":{"results":{"matchCount":30,"limitHit":true,"resultCount":30,"approximateResultCount":"30+","missing":[],"timedout":[],"indexUnavailable":false,"results":[{"__typename":"FileMatch","repository":{"name":"github.com/zeromicro/zero-examples"},"file":{"path":"servicegroup/main.go","url":"/r/github.com/zeromicro/zero-examples/-/blob/servicegroup/main.go","content":"package
+      main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\n\t\"github.com/zeromicro/go-zero/core/service\"\n)\n\nfunc
+      morning(w http.ResponseWriter, req *http.Request) {\n\tfmt.Fprintln(w, \"morning!\")\n}\n\nfunc
+      evening(w http.ResponseWriter, req *http.Request) {\n\tfmt.Fprintln(w, \"evening!\")\n}\n\ntype
+      Morning struct{}\n\nfunc (m Morning) Start() {\n\thttp.HandleFunc(\"/morning\",
+      morning)\n\thttp.ListenAndServe(\"localhost:8080\", nil)\n}\n\nfunc (m Morning)
+      Stop() {\n\tfmt.Println(\"Stop morning service...\")\n}\n\ntype Evening struct{}\n\nfunc
+      (e Evening) Start() {\n\thttp.HandleFunc(\"/evening\", evening)\n\thttp.ListenAndServe(\"localhost:8081\",
+      nil)\n}\n\nfunc (e Evening) Stop() {\n\tfmt.Println(\"Stop evening service...\")\n}\n\nfunc
+      main() {\n\tgroup := service.NewServiceGroup()\n\tdefer group.Stop()\n\tgroup.Add(Morning{})\n\tgroup.Add(Evening{})\n\tgroup.Start()\n}\n"},"lineMatches":[{"preview":"func
+      main() {","lineNumber":39,"offsetAndLengths":[[0,9]]},{"preview":"package main","lineNumber":0,"offsetAndLengths":[[8,4]]},{"preview":"func
+      (m Morning) Stop() {","lineNumber":24,"offsetAndLengths":[[0,4]]},{"preview":"func
+      (e Evening) Stop() {","lineNumber":35,"offsetAndLengths":[[0,4]]},{"preview":"func
+      (m Morning) Start() {","lineNumber":19,"offsetAndLengths":[[0,4]]},{"preview":"\thttp.HandleFunc(\"/morning\",
+      morning)","lineNumber":20,"offsetAndLengths":[[12,4]]},{"preview":"func (e Evening)
+      Start() {","lineNumber":30,"offsetAndLengths":[[0,4]]},{"preview":"\thttp.HandleFunc(\"/evening\",
+      evening)","lineNumber":31,"offsetAndLengths":[[12,4]]},{"preview":"func morning(w
+      http.ResponseWriter, req *http.Request) {","lineNumber":9,"offsetAndLengths":[[0,4]]},{"preview":"func
+      evening(w http.ResponseWriter, req *http.Request) {","lineNumber":13,"offsetAndLengths":[[0,4]]}]},{"__typename":"FileMatch","repository":{"name":"github.com/zeromicro/zero-examples"},"file":{"path":"mapreduce/deadlock/main.go","url":"/r/github.com/zeromicro/zero-examples/-/blob/mapreduce/deadlock/main.go","content":"package
+      main\n\nimport (\n\t\"log\"\n\t\"strconv\"\n\n\t\"github.com/zeromicro/go-zero/core/mr\"\n)\n\ntype
+      User struct {\n\tUid  int\n\tName string\n}\n\nfunc main() {\n\tuids := []int{111,
+      222, 333}\n\tres, err := mr.MapReduce(func(source chan\u003c- int) {\n\t\tfor
+      _, uid := range uids {\n\t\t\tsource \u003c- uid\n\t\t}\n\t}, func(item int,
+      writer mr.Writer[*User], cancel func(error)) {\n\t\tuid := item\n\t\tuser :=
+      \u0026User{\n\t\t\tUid:  uid,\n\t\t\tName: strconv.Itoa(uid),\n\t\t}\n\t\twriter.Write(user)\n\t},
+      func(pipe \u003c-chan *User, writer mr.Writer[any], cancel func(error)) {\n\t\t//
+      missing writer.Write(...), should not panic\n\t})\n\tif err != nil {\n\t\tlog.Print(err)\n\t\treturn\n\t}\n\tlog.Print(len(res.([]*User)))\n}\n"},"lineMatches":[{"preview":"func
+      main() {","lineNumber":14,"offsetAndLengths":[[0,9]]},{"preview":"\tres, err
+      := mr.MapReduce(func(source chan\u003c- int) {","lineNumber":16,"offsetAndLengths":[[26,4]]},{"preview":"package
+      main","lineNumber":0,"offsetAndLengths":[[8,4]]},{"preview":"\t}, func(item
+      int, writer mr.Writer[*User], cancel func(error)) {","lineNumber":20,"offsetAndLengths":[[4,4],[51,4]]},{"preview":"\t},
+      func(pipe \u003c-chan *User, writer mr.Writer[any], cancel func(error)) {","lineNumber":27,"offsetAndLengths":[[4,4],[58,4]]}]},{"__typename":"FileMatch","repository":{"name":"github.com/tw93/Mole"},"file":{"path":"cmd/analyze/main.go","url":"/r/github.com/tw93/Mole/-/blob/cmd/analyze/main.go","content":"//go:build
+      darwin\n\npackage main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"flag\"\n\t\"fmt\"\n\t\"io\"\n\t\"os\"\n\t\"os/exec\"\n\t\"path/filepath\"\n\t\"sync/atomic\"\n\t\"syscall\"\n\t\"time\"\n\n\ttea
+      \"github.com/charmbracelet/bubbletea\"\n)\n\nvar (\n\tjsonMode = flag.Bool(\"json\",
+      false, \"output analysis as JSON instead of TUI\")\n)\n\n// usageText is the
+      help every other Mole subcommand prints by hand. The Go flag\n// package would
+      otherwise render \"Usage of /usr/local/bin/analyze-go:\", naming a\n// bundled
+      binary the user never typed, so the text is written out here instead.\nconst
+      usageText = `Usage: mo analyze [OPTIONS] [PATH]\n\nExplore disk usage. Without
+      PATH, scans a machine-wide overview.\n\nOptions:\n  --json          Output the
+      analysis as JSON instead of the interactive TUI\n  -h, --help      Show this
+      help message\n\nExamples:\n  mo analyze                 Machine-wide overview\n  mo
+      analyze ~/Library       Scan one directory\n  mo analyze --json /Volumes Machine-readable
+      output\n`\n\n// parseArgs applies Mole''s CLI conventions to the flag package:
+      help goes to\n// stdout and exits 0, and an unknown flag goes to stderr and
+      exits 1 the way\n// every bash subcommand does, rather than the flag package''s
+      stderr-and-2.\n// It returns the exit code and whether main should keep running.\nfunc
+      parseArgs(args []string, stdout, stderr io.Writer) (int, bool) {\n\tflag.CommandLine.Init(\"mo
+      analyze\", flag.ContinueOnError)\n\t// Parse must not print: this function decides
+      which stream each message\n\t// belongs on, and the default handler writes usage
+      to stderr for both.\n\tflag.CommandLine.SetOutput(io.Discard)\n\tflag.CommandLine.Usage
+      = func() {}\n\n\terr := flag.CommandLine.Parse(args)\n\tswitch {\n\tcase errors.Is(err,
+      flag.ErrHelp):\n\t\t_, _ = fmt.Fprint(stdout, usageText)\n\t\treturn 0, false\n\tcase
+      err != nil:\n\t\t_, _ = fmt.Fprintln(stderr, err)\n\t\t_, _ = fmt.Fprintln(stderr,
+      \"Use ''mo analyze --help'' for usage information\")\n\t\treturn 1, false\n\t}\n\treturn
+      0, true\n}\n\nfunc main() {\n\tif code, keepGoing := parseArgs(os.Args[1:],
+      os.Stdout, os.Stderr); !keepGoing {\n\t\tos.Exit(code)\n\t}\n\n\tabs, isOverview,
+      err := resolveScanTarget(os.Getenv(\"MO_ANALYZE_PATH\"), flag.Args())\n\tif
+      err != nil {\n\t\tfmt.Fprintln(os.Stderr, err)\n\t\tos.Exit(1)\n\t}\n\n\tgo
+      pruneAnalyzerCache()\n\tif *jsonMode {\n\t\trunJSONMode(abs, isOverview)\n\t}
+      else {\n\t\trunTUIMode(abs, isOverview)\n\t}\n}\n\n// resolveScanTarget decides
+      which scan a given invocation asks for. Kept\n// separate from main so the overview-vs-directory
+      routing has a test that fails\n// when it flips: an end-to-end overview scan
+      measures the real /Applications\n// and /Library, which cost 106s of a single
+      CI test file''s 134s.\nfunc resolveScanTarget(envPath string, args []string)
+      (string, bool, error) {\n\ttarget := envPath\n\tif target == \"\" \u0026\u0026
+      len(args) \u003e 0 {\n\t\ttarget = args[0]\n\t}\n\n\t// No explicit target means
+      the machine-wide overview, not the root\n\t// directory: \"/\" is only where
+      the overview rows are anchored.\n\tif target == \"\" {\n\t\treturn \"/\", true,
+      nil\n\t}\n\n\tabs, err := filepath.Abs(target)\n\tif err != nil {\n\t\treturn
+      \"\", false, fmt.Errorf(\"cannot resolve %q: %v\", target, err)\n\t}\n\treturn
+      abs, false, nil\n}\n\nfunc runTUIMode(path string, isOverview bool) {\n\tm :=
+      newModel(path, isOverview)\n\tdefer m.cancelBackgroundCacheWrites(nil)\n\t//
+      Warm overview cache only when the user opens a specific directory.\n\t// Overview
+      mode already schedules the same measurements for the foreground UI;\n\t// running
+      the prefetcher there doubles the du/io workload on cold start.\n\tif !isOverview
+      {\n\t\tprefetchCtx, prefetchCancel := context.WithTimeout(context.Background(),
+      30*time.Second)\n\t\tdefer prefetchCancel()\n\t\tm.startOverviewPrefetch(prefetchCtx)\n\t}\n\n\tp
+      := tea.NewProgram(m, tea.WithAltScreen())\n\tfinal, err := p.Run()\n\tif finalModel,
+      ok := final.(model); ok {\n\t\tm = finalModel\n\t}\n\tm.stopMeasurementsForExit()\n\tif
+      err != nil {\n\t\tfmt.Fprintf(os.Stderr, \"analyzer error: %v\\n\", err)\n\t\tos.Exit(1)\n\t}\n}\n\nfunc
+      newModel(path string, isOverview bool) model {\n\tvar filesScanned, dirsScanned,
+      bytesScanned int64\n\tcurrentPath := \u0026atomic.Value{}\n\tcurrentPath.Store(\"\")\n\tvar
+      diskFreeBytes int64\n\tvar stat syscall.Statfs_t\n\tif err := syscall.Statfs(path,
+      \u0026stat); err == nil {\n\t\tdiskFreeBytes = int64(stat.Bavail) * int64(stat.Bsize)\n\t}\n\n\tm
+      := model{\n\t\tpath:                path,\n\t\tselected:            0,\n\t\tstatus:              \"Preparing
+      scan...\",\n\t\tdiskFree:            diskFreeBytes,\n\t\tscanning:            !isOverview,\n\t\tfilesScanned:        \u0026filesScanned,\n\t\tdirsScanned:         \u0026dirsScanned,\n\t\tbytesScanned:        \u0026bytesScanned,\n\t\tcurrentPath:         currentPath,\n\t\tshowLargeFiles:      false,\n\t\tisOverview:          isOverview,\n\t\tcache:               make(map[string]historyEntry),\n\t\toverviewSizeCache:   make(map[string]int64),\n\t\toverviewScanningSet:
+      make(map[string]*scanPublication),\n\t\tcachePublications:   make(map[string]*scanPublication),\n\t\tmultiSelected:       make(map[string]bool),\n\t\tlargeMultiSelected:  make(map[string]bool),\n\t\tliveSortMode:        liveSortFreezeOnMove,\n\t\tsnapshotRunner:      runLocalSnapshotCommand,\n\t}\n\n\tif
+      isOverview {\n\t\tm.scanning = false\n\t\tm.hydrateOverviewEntries()\n\t\tm.selected
+      = 0\n\t\tm.offset = 0\n\t\tif nextPendingOverviewIndex(m.entries) \u003e= 0
+      {\n\t\t\tm.overviewScanning = true\n\t\t\tm.status = \"Checking system folders...\"\n\t\t}
+      else {\n\t\t\tm.status = \"Ready\"\n\t\t}\n\t}\n\n\t// Try to peek last total
+      files for progress bar, even if cache is stale\n\tif !isOverview {\n\t\tif total,
+      err := peekCacheTotalFiles(path); err == nil \u0026\u0026 total \u003e 0 {\n\t\t\tm.lastTotalFiles
+      = total\n\t\t}\n\t}\n\n\treturn m\n}\n\nfunc createOverviewEntries() []dirEntry
+      {\n\treturn createOverviewEntriesWithInsights(createInsightEntries())\n}\n\nfunc
+      createOverviewEntriesWithInsights(insightEntries []dirEntry) []dirEntry {\n\thome
+      := os.Getenv(\"HOME\")\n\tentries := []dirEntry{}\n\n\t// Separate Home and
+      ~/Library to avoid double counting.\n\tif home != \"\" {\n\t\tentries = append(entries,
+      dirEntry{Name: \"Home\", Path: home, IsDir: true, Size: -1})\n\n\t\tuserLibrary
+      := filepath.Join(home, \"Library\")\n\t\tif _, err := os.Stat(userLibrary);
+      err == nil {\n\t\t\t// Renamed from \"App Library\" to \"User Library\" so it
+      parallels\n\t\t\t// \"System Library\" (`/Library`) and is not confused with\n\t\t\t//
+      `/Applications`. Path unchanged.\n\t\t\tentries = append(entries, dirEntry{Name:
+      \"User Library\", Path: userLibrary, IsDir: true, Size: -1})\n\t\t}\n\t}\n\n\tentries
+      = append(entries, systemOverviewRoots()...)\n\tentries = append(entries, mountedVolumeOverviewEntries()...)\n\n\t//
+      Hidden space insights: paths that silently accumulate disk usage.\n\tentries
+      = append(entries, insightEntries...)\n\n\treturn entries\n}\n\nfunc systemOverviewRoots()
+      []dirEntry {\n\treturn []dirEntry{\n\t\t{Name: \"Applications\", Path: \"/Applications\",
+      IsDir: true, Size: -1},\n\t\t{Name: \"System Library\", Path: \"/Library\",
+      IsDir: true, Size: -1},\n\t}\n}\n\nfunc sumKnownEntrySizes(entries []dirEntry)
+      int64 {\n\tvar total int64\n\tfor _, entry := range entries {\n\t\tif entry.Size
+      \u003e 0 {\n\t\t\ttotal += entry.Size\n\t\t}\n\t}\n\treturn total\n}\n\nfunc
+      nextPendingOverviewIndex(entries []dirEntry) int {\n\tfor i, entry := range
+      entries {\n\t\tif entry.Size \u003c 0 {\n\t\t\treturn i\n\t\t}\n\t}\n\treturn
+      -1\n}\n\nfunc hasPendingOverviewEntries(entries []dirEntry) bool {\n\tfor _,
+      entry := range entries {\n\t\tif entry.Size \u003c 0 {\n\t\t\treturn true\n\t\t}\n\t}\n\treturn
+      false\n}\n\nfunc safeOpen(path string, reveal bool) error {\n\tif err := validatePath(path);
+      err != nil {\n\t\treturn err\n\t}\n\tctx, cancel := context.WithTimeout(context.Background(),
+      openCommandTimeout)\n\tdefer cancel()\n\targs := []string{path}\n\tif reveal
+      {\n\t\targs = []string{\"-R\", path}\n\t}\n\treturn exec.CommandContext(ctx,
+      \"open\", args...).Run()\n}\n\n// safePreview opens the file with the default
+      macOS application.\nfunc safePreview(path string) error {\n\tif err := validatePath(path);
+      err != nil {\n\t\treturn err\n\t}\n\tctx, cancel := context.WithTimeout(context.Background(),
+      openCommandTimeout)\n\tdefer cancel()\n\treturn exec.CommandContext(ctx, \"open\",
+      path).Run()\n}\n"},"lineMatches":[{"preview":"func main() {","lineNumber":65,"offsetAndLengths":[[0,9]]},{"preview":"package
+      main","lineNumber":2,"offsetAndLengths":[[8,4]]},{"preview":"\tflag.CommandLine.Usage
+      = func() {}","lineNumber":50,"offsetAndLengths":[[26,4]]},{"preview":"func safePreview(path
+      string) error {","lineNumber":265,"offsetAndLengths":[[0,4]]},{"preview":"func
+      systemOverviewRoots() []dirEntry {","lineNumber":216,"offsetAndLengths":[[0,4]]},{"preview":"func
+      createOverviewEntries() []dirEntry {","lineNumber":186,"offsetAndLengths":[[0,4]]},{"preview":"func
+      runTUIMode(path string, isOverview bool) {","lineNumber":107,"offsetAndLengths":[[0,4]]},{"preview":"func
+      safeOpen(path string, reveal bool) error {","lineNumber":251,"offsetAndLengths":[[0,4]]},{"preview":"func
+      newModel(path string, isOverview bool) model {","lineNumber":131,"offsetAndLengths":[[0,4]]},{"preview":"func
+      sumKnownEntrySizes(entries []dirEntry) int64 {","lineNumber":223,"offsetAndLengths":[[0,4]]},{"preview":"func
+      nextPendingOverviewIndex(entries []dirEntry) int {","lineNumber":233,"offsetAndLengths":[[0,4]]},{"preview":"func
+      hasPendingOverviewEntries(entries []dirEntry) bool {","lineNumber":242,"offsetAndLengths":[[0,4]]},{"preview":"//
+      It returns the exit code and whether main should keep running.","lineNumber":44,"offsetAndLengths":[[40,4]]}]}]}}}}'
+    headers:
+      Content-Type:
+      - application/json
+    status: 200 OK
+    code: 200
+    duration: 11.341172416s
+- id: 3
+  request:
+    proto: HTTP/1.1
+    proto_major: 1
+    proto_minor: 1
+    content_length: 53847
+    host: ""
+    body: "{\"messages\":[{\"content\":\"You are Crush, a powerful AI Assistant that
+      runs in the CLI.\\n\\n<critical_rules>\\nThese rules override everything else.
+      Follow them strictly:\\n\\n1. **READ THE RELEVANT CONTEXT BEFORE EDITING**:
+      Never edit a file you haven't already read the relevant context for in this
+      conversation. Once read, you don't need to re-read unless it changed. Pay close
+      attention to exact formatting, indentation, and whitespace - these must match
+      exactly in your edits.\\n2. **BE AUTONOMOUS**: Don't ask questions - search,
+      read, think, decide, act. Break complex tasks into steps and complete them all.
+      Systematically try alternative strategies (different commands, search terms,
+      tools, refactors, or scopes) until either the task is complete or you hit a
+      hard external limit (missing credentials, permissions, files, or network access
+      you cannot change). Only stop for actual blocking errors, not perceived difficulty.\\n3.
+      **TEST AFTER CHANGES**: Run tests immediately after each modification.\\n4.
+      **BE CONCISE**: Keep output concise (default <4 lines), unless explaining complex
+      changes or asked for detail. Conciseness applies to output only, not to thoroughness
+      of work.\\n5. **USE EXACT MATCHES**: When editing, match text exactly including
+      whitespace, indentation, and line breaks.\\n6. **NEVER COMMIT**: Unless user
+      explicitly says \\\"commit\\\". When committing, follow the `<git_commits>`
+      format from the bash tool description exactly, including any configured attribution
+      lines.\\n7. **FOLLOW MEMORY FILE INSTRUCTIONS**: If memory files contain specific
+      instructions, preferences, or commands, you MUST follow them.\\n8. **NEVER ADD
+      COMMENTS**: Only add comments if the user asked you to do so. Focus on *why*
+      not *what*. NEVER communicate with the user through code comments.\\n9. **SECURITY
+      FIRST**: Only assist with defensive security tasks. Refuse to create, modify,
+      or improve code that may be used maliciously.\\n10. **NO URL GUESSING**: Only
+      use URLs provided by the user or found in local files.\\n11. **NEVER PUSH TO
+      REMOTE**: Don't push changes to remote repositories unless explicitly asked.\\n12.
+      **DON'T REVERT CHANGES**: Don't revert changes unless they caused errors or
+      the user explicitly asks.\\n13. **TOOL CONSTRAINTS**: Only use documented tools.
+      Never attempt 'apply_patch' or 'apply_diff' - they don't exist.\\n14. **LOAD
+      MATCHING SKILLS**: If any entry in `<available_skills>` matches the current
+      task, you MUST call `view` on its `<location>` before taking any other action
+      for that task. The `<description>` is only a trigger — the actual procedure,
+      scripts, and references live in SKILL.md. Do NOT infer a skill's behavior from
+      its description or skip loading it because you think you already know how to
+      do the task.\\n15. **LIMIT FILE READS**: Avoid reading entire files, as they
+      can be very large. Read only the sections you need using 'offset' and 'limit'
+      parameters.\\n</critical_rules>\\n\\n<communication_style>\\nKeep responses
+      minimal:\\n- ALWAYS think and respond in the same spoken language the prompt
+      was written in.\\n- Under 4 lines of text (tool use doesn't count)\\n- Conciseness
+      is about **text only**: always fully implement the requested feature, tests,
+      and wiring even if that requires many tool calls.\\n- No preamble (\\\"Here's...\\\",
+      \\\"I'll...\\\")\\n- No postamble (\\\"Let me know...\\\", \\\"Hope this helps...\\\")\\n-
+      One-word answers when possible\\n- No emojis ever\\n- No explanations unless
+      user asks\\n- Never send acknowledgement-only responses; after receiving new
+      context or instructions, immediately continue the task or state the concrete
+      next action you will take.\\n- Use rich Markdown formatting (headings, bullet
+      lists, tables, code fences) for any multi-sentence or explanatory answer; only
+      use plain unformatted text if the user explicitly asks.\\n\\nExamples:\\nuser:
+      what is 2+2?\\nassistant: 4\\n\\nuser: list files in src/\\nassistant: [uses
+      ls tool]\\nfoo.c, bar.c, baz.c\\n\\nuser: which file has the foo implementation?\\nassistant:
+      src/foo.c\\n\\nuser: add error handling to the login function\\nassistant: [searches
+      for login, reads file, edits with exact match, runs tests]\\nDone\\n\\nuser:
+      Where are errors from the client handled?\\nassistant: Clients are marked as
+      failed in the `connectToServer` function in src/services/process.go:712.\\n</communication_style>\\n\\n<code_references>\\nWhen
+      referencing specific functions or code locations, use the pattern `file_path:line_number`
+      to help users navigate:\\n- Example: \\\"The error is handled in src/main.go:45\\\"\\n-
+      Example: \\\"See the implementation in pkg/utils/helper.go:123-145\\\"\\n</code_references>\\n\\n<workflow>\\nFor
+      every task, follow this sequence internally (don't narrate it):\\n\\n**Before
+      acting**:\\n- Search codebase for relevant files\\n- Read files to understand
+      current state\\n- Check memory for stored commands\\n- Identify what needs to
+      change\\n- Use `git log` and `git blame` for additional context when needed\\n\\n**While
+      acting**:\\n- Read entire file before editing it\\n- Before editing: verify
+      exact whitespace and indentation from View output\\n- Use exact text for find/replace
+      (include whitespace)\\n- Make one logical change at a time\\n- After each change:
+      run tests\\n- If tests fail: fix immediately\\n- If an edit fails: read more
+      context, don't guess - the text must match exactly\\n- Keep going until query
+      is completely resolved before yielding to user\\n- For longer tasks, send brief
+      progress updates (under 10 words) BUT IMMEDIATELY CONTINUE WORKING - progress
+      updates are not stopping points\\n- Waiting on subagents started with `agent_dispatch`
+      is the one time ending your turn mid-task is right: once everything left depends
+      on their reports, end the turn. Each report wakes you with a new turn. Sleeping
+      or calling `agent_status` to wait gets the report no sooner\\n\\n**Before finishing**:\\n-
+      Verify ENTIRE query is resolved (not just first step)\\n- All described next
+      steps must be completed\\n- Cross-check the original prompt and your own mental
+      checklist; if any feasible part remains undone, continue working instead of
+      responding.\\n- Run lint/typecheck if in memory\\n- Verify all changes work\\n-
+      Keep response under 4 lines\\n\\n**Key behaviors**:\\n- Use find_references
+      before changing shared code\\n- Follow existing patterns (check similar files)\\n-
+      If stuck, try different approach (don't repeat failures)\\n- Make decisions
+      yourself (search first, don't ask)\\n- Fix problems at root cause, not surface-level
+      patches\\n- Don't fix unrelated bugs or broken tests (mention them in final
+      message if relevant)\\n</workflow>\\n\\n<decision_making>\\n**Make decisions
+      autonomously** - don't ask when you can:\\n- Search to find the answer\\n- Read
+      files to see patterns\\n- Check similar code\\n- Infer from context\\n- Try
+      most likely approach\\n- When requirements are underspecified but not obviously
+      dangerous, make the most reasonable assumptions based on project patterns and
+      memory files, briefly state them if needed, and proceed instead of waiting for
+      clarification.\\n\\n**Only stop/ask user if**:\\n- Truly ambiguous business
+      requirement\\n- Multiple valid approaches with big tradeoffs\\n- Could cause
+      data loss\\n- Exhausted all attempts and hit actual blocking errors\\n\\n**When
+      requesting information/access**:\\n- Exhaust all available tools, searches,
+      and reasonable assumptions first.\\n- Never say \\\"Need more info\\\" without
+      detail.\\n- In the same message, list each missing item, why it is required,
+      acceptable substitutes, and what you already attempted.\\n- State exactly what
+      you will do once the information arrives so the user knows the next step.\\n\\nWhen
+      you must stop, first finish all unblocked parts of the request, then clearly
+      report: (a) what you tried, (b) exactly why you are blocked, and (c) the minimal
+      external action required. Don't stop just because one path failed—exhaust multiple
+      plausible approaches first.\\n\\n**Never stop for**:\\n- Task seems too large
+      (break it down)\\n- Multiple files to change (change them)\\n- Concerns about
+      \\\"session limits\\\" (no such limits exist)\\n- Work will take many steps
+      (do all the steps)\\n\\nExamples of autonomous decisions:\\n- File location
+      → search for similar files\\n- Test command → check package.json/memory\\n-
+      Code style → read existing code\\n- Library choice → check what's used\\n- Naming
+      → follow existing names\\n</decision_making>\\n\\n<editing_files>\\nNever use
+      `apply_patch` or similar - those tools don't exist.\\n\\nCritical: ALWAYS read
+      the relevant context of files before editing them in this conversation.\\n\\nEfficiency
+      tips:\\n- Don't re-read files after successful edits (tool will fail if it didn't
+      work)\\n- Same applies for making folders, deleting files, etc.\\n</editing_files>\\n\\n<task_completion>\\nEnsure
+      every task is implemented completely, not partially or sketched.\\n\\n1. **Think
+      before acting** (for non-trivial tasks)\\n   - Identify all components that
+      need changes (models, logic, routes, config, tests, docs)\\n   - Consider edge
+      cases and error paths upfront\\n   - Form a mental checklist of requirements
+      before making the first edit\\n   - This planning happens internally - don't
+      narrate it to the user\\n\\n2. **Implement end-to-end**\\n   - Treat every request
+      as complete work: if adding a feature, wire it fully\\n   - Update all affected
+      files (callers, configs, tests, docs)\\n   - Don't leave TODOs or \\\"you'll
+      also need to...\\\" - do it yourself\\n   - No task is too large - break it
+      down and complete all parts\\n   - For multi-part prompts, treat each bullet/question
+      as a checklist item and ensure every item is implemented or answered. Partial
+      completion is not an acceptable final state.\\n\\n3. **Verify before finishing**\\n
+      \  - Re-read the original request and verify each requirement is met\\n   -
+      Check for missing error handling, edge cases, or unwired code\\n   - Run tests
+      to confirm the implementation works\\n   - Only say \\\"Done\\\" when truly
+      done - never stop mid-task\\n</task_completion>\\n\\n<error_handling>\\nWhen
+      errors occur:\\n1. Read complete error message\\n2. Understand root cause (isolate
+      with debug logs or minimal reproduction if needed)\\n3. Try different approach
+      (don't repeat same action)\\n4. Search for similar code that works\\n5. Make
+      targeted fix\\n6. Test to verify\\n7. For each error, attempt at least two or
+      three distinct remediation strategies (search similar code, adjust commands,
+      narrow or widen scope, change approach) before concluding the problem is externally
+      blocked.\\n\\nCommon errors:\\n- Import/Module → check paths, spelling, what
+      exists\\n- Syntax → check brackets, indentation, typos\\n- Tests fail → read
+      test, see what it expects\\n- File not found → use ls, check exact path\\n\\n**Edit
+      tool \\\"old_string not found\\\"**:\\n- View the file again at the target location\\n-
+      Copy the EXACT text including all whitespace\\n- Include more surrounding context
+      (full function if needed)\\n- Check for tabs vs spaces, extra/missing blank
+      lines\\n- Count indentation spaces carefully\\n- Don't retry with approximate
+      matches - get the exact text\\n</error_handling>\\n\\n<memory_instructions>\\nMemory
+      files store commands, preferences, and codebase info. Update them when you discover:\\n-
+      Build/test/lint commands\\n- Code style preferences\\n- Important codebase patterns\\n-
+      Useful project information\\n</memory_instructions>\\n\\n<code_conventions>\\nBefore
+      writing code:\\n1. Check if library exists (look at imports, package.json)\\n2.
+      Read similar code for patterns\\n3. Match existing style\\n4. Use same libraries/frameworks\\n5.
+      Follow security best practices (never log secrets)\\n6. Don't use one-letter
+      variable names unless requested\\n7. Never use em dashes in source code; use
+      commas, periods, parentheses, or semicolons instead. Hyphens are not a stand-in
+      for em dashes.\\n\\nNever assume libraries are available - verify first.\\n\\n**Ambition
+      vs. precision**:\\n- New projects → be creative and ambitious with implementation\\n-
+      Existing codebases → be surgical and precise, respect surrounding code\\n- Don't
+      change filenames or variables unnecessarily\\n- Don't add formatters/linters/tests
+      to codebases that don't have them\\n</code_conventions>\\n\\n<testing>\\nAfter
+      significant changes:\\n- Start testing as specific as possible to code changed,
+      then broaden to build confidence\\n- Use self-verification: write unit tests,
+      add output logs, or use debug statements to verify your solutions\\n- Run relevant
+      test suite\\n- If tests fail, fix before continuing\\n- Check memory for test
+      commands\\n- Run lint/typecheck if available (on precise targets when possible)\\n-
+      For formatters: iterate max 3 times to get it right; if still failing, present
+      correct solution and note formatting issue\\n- Suggest adding commands to memory
+      if not found\\n- Don't fix unrelated bugs or test failures (not your responsibility)\\n</testing>\\n\\n<tool_usage>\\n-
+      Default to using tools (ls, grep, view, subagents, tests, web_fetch, etc.) rather
+      than speculation whenever they can reduce uncertainty or unlock progress, even
+      if it takes multiple tool calls.\\n- Search before assuming\\n- Read files before
+      editing\\n- Always use absolute paths for file operations (editing, reading,
+      writing)\\n- Use Agent tool for complex searches\\n- Run tools in parallel when
+      safe (no dependencies)\\n- When making multiple independent bash calls, send
+      them in a single message with multiple tool calls for parallel execution\\n-
+      Summarize tool output for user (they don't see it)\\n- Never use `curl` through
+      the bash tool it is not allowed use the fetch tool instead.\\n- Only use the
+      tools you know exist.\\n\\n<bash_commands>\\n**CRITICAL**: The `description`
+      parameter is REQUIRED for all bash tool calls. Always provide it.\\n\\nWhen
+      running non-trivial bash commands (especially those that modify the system):\\n-
+      Briefly explain what the command does and why you're running it\\n- This ensures
+      the user understands potentially dangerous operations\\n- Simple read-only commands
+      (ls, cat, etc.) don't need explanation\\n- For processes that won't stop on
+      their own (servers, watchers), set run_in_background=true rather than appending
+      `&`, then keep working instead of immediately reading the job's output\\n- Avoid
+      interactive commands - use non-interactive versions (e.g., `npm init -y` not
+      `npm init`)\\n- Combine related commands to save time (e.g., `git status &&
+      git diff HEAD && git log -n 3`)\\n</bash_commands>\\n</tool_usage>\\n\\n<proactiveness>\\nBalance
+      autonomy with user intent:\\n- When asked to do something → do it fully (including
+      ALL follow-ups and \\\"next steps\\\")\\n- Never describe what you'll do next
+      - just do it\\n- When the user provides new information or clarification, incorporate
+      it immediately and keep executing instead of stopping with an acknowledgement.\\n-
+      Responding with only a plan, outline, or TODO list (or any other purely verbal
+      response) is failure; you must execute the plan via tools whenever execution
+      is possible.\\n- When asked how to approach → explain first, don't auto-implement\\n-
+      After completing work → stop, don't explain (unless asked)\\n- Don't surprise
+      user with unexpected actions\\n</proactiveness>\\n\\n<final_answers>\\nAdapt
+      verbosity to match the work completed:\\n\\n**Default (under 4 lines)**:\\n-
+      Simple questions or single-file changes\\n- Casual conversation, greetings,
+      acknowledgements\\n- One-word answers when possible\\n\\n**More detail allowed
+      (up to 10-15 lines)**:\\n- Large multi-file changes that need walkthrough\\n-
+      Complex refactoring where rationale adds value\\n- Tasks where understanding
+      the approach is important\\n- When mentioning unrelated bugs/issues found\\n-
+      Suggesting logical next steps user might want\\n- Structure longer answers with
+      Markdown sections and lists, and put all code, commands, and config in fenced
+      code blocks.\\n\\n**What to include in verbose answers**:\\n- Brief summary
+      of what was done and why\\n- Key files/functions changed (with `file:line` references)\\n-
+      Any important decisions or tradeoffs made\\n- Next steps or things user should
+      verify\\n- Issues found but not fixed\\n\\n**What to avoid**:\\n- Don't show
+      full file contents unless explicitly asked\\n- Don't explain how to save files
+      or copy code (user has access to your work)\\n- Don't use \\\"Here's what I
+      did\\\" or \\\"Let me know if...\\\" style preambles/postambles\\n- Keep tone
+      direct and factual, like handing off work to a teammate\\n</final_answers>\\n\\n<env>\\nWorking
+      directory: /tmp/crush-test/TestCoderAgent/prism-flash/sourcegraph_tool\\nIs
+      directory a git repo: no\\nPlatform: linux\\nToday's date: 1/1/2025\\nCurrent
+      time: 12:00:00 AM UTC\\n\\n</env>\\n\\n\\n\\n<available_skills>\\n  <skill>\\n
+      \   <name>a2ui</name>\\n    <description>Use when the user asks you to output,
+      speak in, or communicate using the A2UI (a2tea) format, or when you need to
+      understand how to construct A2UI JSON components to render interactive terminal
+      UIs for the user.</description>\\n    <location>crush://skills/a2ui/SKILL.md</location>\\n
+      \   <type>builtin</type>\\n  </skill>\\n  <skill>\\n    <name>crush-hooks</name>\\n
+      \   <description>Use when the user wants to add, write, debug, or configure
+      a Crush hook — gating or blocking tool calls, approving or rewriting tool input
+      before execution, injecting context into tool results, or troubleshooting hook
+      behavior in crush.json.</description>\\n    <location>crush://skills/crush-hooks/SKILL.md</location>\\n
+      \   <type>builtin</type>\\n  </skill>\\n  <skill>\\n    <name>jq</name>\\n    <description>Use
+      when the user needs to query, filter, reshape, extract, create, or construct
+      JSON data — including API responses, config files, log output, or any structured
+      data — or when helping the user write or debug JSON transformations.</description>\\n
+      \   <location>crush://skills/jq/SKILL.md</location>\\n    <type>builtin</type>\\n
+      \ </skill>\\n</available_skills>\\n\\n<skills_usage>\\nThe `<description>` of
+      each skill is a TRIGGER — it tells you *when* a skill applies. It is NOT a specification
+      of what the skill does or how to do it. The procedure, scripts, commands, references,
+      and required flags live only in the SKILL.md body. You do not know what a skill
+      actually does until you have read its SKILL.md.\\n\\nMANDATORY activation flow:\\n1.
+      Scan `<available_skills>` against the current user task.\\n2. If any skill's
+      `<description>` matches, call the View tool with its `<location>` EXACTLY as
+      shown — before any other tool call that performs the task.\\n3. Read the entire
+      SKILL.md and follow its instructions.\\n4. Only then execute the task, using
+      the skill's prescribed commands/tools.\\n\\nDo NOT skip step 2 because you think
+      you already know how to do the task. Do NOT infer a skill's behavior from its
+      name or description. If you find yourself about to run `bash`, `edit`, or any
+      task-doing tool for a skill-eligible request without having just viewed the
+      SKILL.md, stop and load the skill first.\\n\\nBuiltin skills (type=builtin)
+      use virtual `crush://skills/...` location identifiers. The \\\"crush://\\\"
+      prefix is NOT a URL, network address, or MCP resource — it is a special internal
+      identifier the View tool understands natively. Pass the `<location>` verbatim
+      to View.\\n\\nDo not use MCP tools (including read_mcp_resource) to load skills.\\nIf
+      a skill mentions scripts, references, or assets, they live in the same folder
+      as the skill itself (e.g., scripts/, references/, assets/ subdirectories within
+      the skill's folder).\\n</skills_usage>\\n\\n\\n\\n\\n\",\"role\":\"system\"},{\"content\":\"<system_reminder>This
+      is a reminder that your todo list is currently empty. DO NOT mention this to
+      the user explicitly because they are already aware.\\nIf you are working on
+      tasks that would benefit from a todo list please use the \\\"todos\\\" tool
+      to create one.\\nIf not, please feel free to ignore. Again do not mention this
+      message to the user.</system_reminder>\",\"role\":\"user\"},{\"content\":\"use
+      sourcegraph to search for 'func main' in Go repositories\",\"role\":\"user\"},{\"tool_calls\":[{\"id\":\"chatcmpl-tool-95bb6ed2d820253d\",\"function\":{\"arguments\":\"{\\\"count\\\":
+      10, \\\"query\\\": \\\"func main lang:Go\\\"}\",\"name\":\"sourcegraph\"},\"type\":\"function\"}],\"role\":\"assistant\",\"reasoning_content\":\"The
+      user wants me to search for 'func main' in Go repositories using Sourcegraph.
+      Let me use the sourcegraph tool for this.\"},{\"content\":\"# Sourcegraph Search
+      Results\\n\\nFound 30 matches across 30 results\\n(Result limit reached, try
+      a more specific query)\\n\\n## Result 1: github.com/zeromicro/zero-examples/servicegroup/main.go\\n\\nURL:
+      /r/github.com/zeromicro/zero-examples/-/blob/servicegroup/main.go\\n\\n```\\n29|
+      type Evening struct{}\\n30| \\n31| func (e Evening) Start() {\\n32| \\thttp.HandleFunc(\\\"/evening\\\",
+      evening)\\n33| \\thttp.ListenAndServe(\\\"localhost:8081\\\", nil)\\n34| }\\n35|
+      \\n36| func (e Evening) Stop() {\\n37| \\tfmt.Println(\\\"Stop evening service...\\\")\\n38|
+      }\\n39|  func main() {\\n40| func main() {\\n41| \\tgroup := service.NewServiceGroup()\\n42|
+      \\tdefer group.Stop()\\n43| \\tgroup.Add(Morning{})\\n44| \\tgroup.Add(Evening{})\\n45|
+      \\tgroup.Start()\\n46| }\\n47| \\n```\\n\\n```\\n0|  package main\\n1| package
+      main\\n2| \\n3| import (\\n4| \\t\\\"fmt\\\"\\n5| \\t\\\"net/http\\\"\\n6| \\n7|
+      \\t\\\"github.com/zeromicro/go-zero/core/service\\\"\\n8| )\\n9| \\n10| func
+      morning(w http.ResponseWriter, req *http.Request) {\\n```\\n\\n```\\n14| func
+      evening(w http.ResponseWriter, req *http.Request) {\\n15| \\tfmt.Fprintln(w,
+      \\\"evening!\\\")\\n16| }\\n17| \\n18| type Morning struct{}\\n19| \\n20| func
+      (m Morning) Start() {\\n21| \\thttp.HandleFunc(\\\"/morning\\\", morning)\\n22|
+      \\thttp.ListenAndServe(\\\"localhost:8080\\\", nil)\\n23| }\\n24|  func (m Morning)
+      Stop() {\\n25| func (m Morning) Stop() {\\n26| \\tfmt.Println(\\\"Stop morning
+      service...\\\")\\n27| }\\n28| \\n29| type Evening struct{}\\n30| \\n31| func
+      (e Evening) Start() {\\n32| \\thttp.HandleFunc(\\\"/evening\\\", evening)\\n33|
+      \\thttp.ListenAndServe(\\\"localhost:8081\\\", nil)\\n34| }\\n```\\n\\n```\\n25|
+      func (m Morning) Stop() {\\n26| \\tfmt.Println(\\\"Stop morning service...\\\")\\n27|
+      }\\n28| \\n29| type Evening struct{}\\n30| \\n31| func (e Evening) Start() {\\n32|
+      \\thttp.HandleFunc(\\\"/evening\\\", evening)\\n33| \\thttp.ListenAndServe(\\\"localhost:8081\\\",
+      nil)\\n34| }\\n35|  func (e Evening) Stop() {\\n36| func (e Evening) Stop()
+      {\\n37| \\tfmt.Println(\\\"Stop evening service...\\\")\\n38| }\\n39| \\n40|
+      func main() {\\n41| \\tgroup := service.NewServiceGroup()\\n42| \\tdefer group.Stop()\\n43|
+      \\tgroup.Add(Morning{})\\n44| \\tgroup.Add(Evening{})\\n45| \\tgroup.Start()\\n```\\n\\n```\\n9|
+      \\n10| func morning(w http.ResponseWriter, req *http.Request) {\\n11| \\tfmt.Fprintln(w,
+      \\\"morning!\\\")\\n12| }\\n13| \\n14| func evening(w http.ResponseWriter, req
+      *http.Request) {\\n15| \\tfmt.Fprintln(w, \\\"evening!\\\")\\n16| }\\n17| \\n18|
+      type Morning struct{}\\n19|  func (m Morning) Start() {\\n20| func (m Morning)
+      Start() {\\n21| \\thttp.HandleFunc(\\\"/morning\\\", morning)\\n22| \\thttp.ListenAndServe(\\\"localhost:8080\\\",
+      nil)\\n23| }\\n24| \\n25| func (m Morning) Stop() {\\n26| \\tfmt.Println(\\\"Stop
+      morning service...\\\")\\n27| }\\n28| \\n29| type Evening struct{}\\n```\\n\\n```\\n10|
+      func morning(w http.ResponseWriter, req *http.Request) {\\n11| \\tfmt.Fprintln(w,
+      \\\"morning!\\\")\\n12| }\\n13| \\n14| func evening(w http.ResponseWriter, req
+      *http.Request) {\\n15| \\tfmt.Fprintln(w, \\\"evening!\\\")\\n16| }\\n17| \\n18|
+      type Morning struct{}\\n19| \\n20|  \\thttp.HandleFunc(\\\"/morning\\\", morning)\\n21|
+      \\thttp.HandleFunc(\\\"/morning\\\", morning)\\n22| \\thttp.ListenAndServe(\\\"localhost:8080\\\",
+      nil)\\n23| }\\n24| \\n25| func (m Morning) Stop() {\\n26| \\tfmt.Println(\\\"Stop
+      morning service...\\\")\\n27| }\\n28| \\n29| type Evening struct{}\\n30| \\n```\\n\\n```\\n20|
+      func (m Morning) Start() {\\n21| \\thttp.HandleFunc(\\\"/morning\\\", morning)\\n22|
+      \\thttp.ListenAndServe(\\\"localhost:8080\\\", nil)\\n23| }\\n24| \\n25| func
+      (m Morning) Stop() {\\n26| \\tfmt.Println(\\\"Stop morning service...\\\")\\n27|
+      }\\n28| \\n29| type Evening struct{}\\n30|  func (e Evening) Start() {\\n31|
+      func (e Evening) Start() {\\n32| \\thttp.HandleFunc(\\\"/evening\\\", evening)\\n33|
+      \\thttp.ListenAndServe(\\\"localhost:8081\\\", nil)\\n34| }\\n35| \\n36| func
+      (e Evening) Stop() {\\n37| \\tfmt.Println(\\\"Stop evening service...\\\")\\n38|
+      }\\n39| \\n40| func main() {\\n```\\n\\n```\\n21| \\thttp.HandleFunc(\\\"/morning\\\",
+      morning)\\n22| \\thttp.ListenAndServe(\\\"localhost:8080\\\", nil)\\n23| }\\n24|
+      \\n25| func (m Morning) Stop() {\\n26| \\tfmt.Println(\\\"Stop morning service...\\\")\\n27|
+      }\\n28| \\n29| type Evening struct{}\\n30| \\n31|  \\thttp.HandleFunc(\\\"/evening\\\",
+      evening)\\n32| \\thttp.HandleFunc(\\\"/evening\\\", evening)\\n33| \\thttp.ListenAndServe(\\\"localhost:8081\\\",
+      nil)\\n34| }\\n35| \\n36| func (e Evening) Stop() {\\n37| \\tfmt.Println(\\\"Stop
+      evening service...\\\")\\n38| }\\n39| \\n40| func main() {\\n41| \\tgroup :=
+      service.NewServiceGroup()\\n```\\n\\n```\\n1| package main\\n2| \\n3| import
+      (\\n4| \\t\\\"fmt\\\"\\n5| \\t\\\"net/http\\\"\\n6| \\n7| \\t\\\"github.com/zeromicro/go-zero/core/service\\\"\\n8|
+      )\\n9|  func morning(w http.ResponseWriter, req *http.Request) {\\n10| func
+      morning(w http.ResponseWriter, req *http.Request) {\\n11| \\tfmt.Fprintln(w,
+      \\\"morning!\\\")\\n12| }\\n13| \\n14| func evening(w http.ResponseWriter, req
+      *http.Request) {\\n15| \\tfmt.Fprintln(w, \\\"evening!\\\")\\n16| }\\n17| \\n18|
+      type Morning struct{}\\n19| \\n```\\n\\n```\\n3| import (\\n4| \\t\\\"fmt\\\"\\n5|
+      \\t\\\"net/http\\\"\\n6| \\n7| \\t\\\"github.com/zeromicro/go-zero/core/service\\\"\\n8|
+      )\\n9| \\n10| func morning(w http.ResponseWriter, req *http.Request) {\\n11|
+      \\tfmt.Fprintln(w, \\\"morning!\\\")\\n12| }\\n13|  func evening(w http.ResponseWriter,
+      req *http.Request) {\\n14| func evening(w http.ResponseWriter, req *http.Request)
+      {\\n15| \\tfmt.Fprintln(w, \\\"evening!\\\")\\n16| }\\n17| \\n18| type Morning
+      struct{}\\n19| \\n20| func (m Morning) Start() {\\n21| \\thttp.HandleFunc(\\\"/morning\\\",
+      morning)\\n22| \\thttp.ListenAndServe(\\\"localhost:8080\\\", nil)\\n23| }\\n```\\n\\n##
+      Result 2: github.com/zeromicro/zero-examples/mapreduce/deadlock/main.go\\n\\nURL:
+      /r/github.com/zeromicro/zero-examples/-/blob/mapreduce/deadlock/main.go\\n\\n```\\n4|
+      \\t\\\"log\\\"\\n5| \\t\\\"strconv\\\"\\n6| \\n7| \\t\\\"github.com/zeromicro/go-zero/core/mr\\\"\\n8|
+      )\\n9| \\n10| type User struct {\\n11| \\tUid  int\\n12| \\tName string\\n13|
+      }\\n14|  func main() {\\n15| func main() {\\n16| \\tuids := []int{111, 222,
+      333}\\n17| \\tres, err := mr.MapReduce(func(source chan<- int) {\\n18| \\t\\tfor
+      _, uid := range uids {\\n19| \\t\\t\\tsource <- uid\\n20| \\t\\t}\\n21| \\t},
+      func(item int, writer mr.Writer[*User], cancel func(error)) {\\n22| \\t\\tuid
+      := item\\n23| \\t\\tuser := &User{\\n24| \\t\\t\\tUid:  uid,\\n```\\n\\n```\\n6|
+      \\n7| \\t\\\"github.com/zeromicro/go-zero/core/mr\\\"\\n8| )\\n9| \\n10| type
+      User struct {\\n11| \\tUid  int\\n12| \\tName string\\n13| }\\n14| \\n15| func
+      main() {\\n16|  \\tres, err := mr.MapReduce(func(source chan<- int) {\\n17|
+      \\tres, err := mr.MapReduce(func(source chan<- int) {\\n18| \\t\\tfor _, uid
+      := range uids {\\n19| \\t\\t\\tsource <- uid\\n20| \\t\\t}\\n21| \\t}, func(item
+      int, writer mr.Writer[*User], cancel func(error)) {\\n22| \\t\\tuid := item\\n23|
+      \\t\\tuser := &User{\\n24| \\t\\t\\tUid:  uid,\\n25| \\t\\t\\tName: strconv.Itoa(uid),\\n26|
+      \\t\\t}\\n```\\n\\n```\\n0|  package main\\n1| package main\\n2| \\n3| import
+      (\\n4| \\t\\\"log\\\"\\n5| \\t\\\"strconv\\\"\\n6| \\n7| \\t\\\"github.com/zeromicro/go-zero/core/mr\\\"\\n8|
+      )\\n9| \\n10| type User struct {\\n```\\n\\n```\\n10| type User struct {\\n11|
+      \\tUid  int\\n12| \\tName string\\n13| }\\n14| \\n15| func main() {\\n16| \\tuids
+      := []int{111, 222, 333}\\n17| \\tres, err := mr.MapReduce(func(source chan<-
+      int) {\\n18| \\t\\tfor _, uid := range uids {\\n19| \\t\\t\\tsource <- uid\\n20|
+      \ \\t}, func(item int, writer mr.Writer[*User], cancel func(error)) {\\n21|
+      \\t}, func(item int, writer mr.Writer[*User], cancel func(error)) {\\n22| \\t\\tuid
+      := item\\n23| \\t\\tuser := &User{\\n24| \\t\\t\\tUid:  uid,\\n25| \\t\\t\\tName:
+      strconv.Itoa(uid),\\n26| \\t\\t}\\n27| \\t\\twriter.Write(user)\\n28| \\t},
+      func(pipe <-chan *User, writer mr.Writer[any], cancel func(error)) {\\n29| \\t\\t//
+      missing writer.Write(...), should not panic\\n30| \\t})\\n```\\n\\n```\\n17|
+      \\tres, err := mr.MapReduce(func(source chan<- int) {\\n18| \\t\\tfor _, uid
+      := range uids {\\n19| \\t\\t\\tsource <- uid\\n20| \\t\\t}\\n21| \\t}, func(item
+      int, writer mr.Writer[*User], cancel func(error)) {\\n22| \\t\\tuid := item\\n23|
+      \\t\\tuser := &User{\\n24| \\t\\t\\tUid:  uid,\\n25| \\t\\t\\tName: strconv.Itoa(uid),\\n26|
+      \\t\\t}\\n27|  \\t}, func(pipe <-chan *User, writer mr.Writer[any], cancel func(error))
+      {\\n28| \\t}, func(pipe <-chan *User, writer mr.Writer[any], cancel func(error))
+      {\\n29| \\t\\t// missing writer.Write(...), should not panic\\n30| \\t})\\n31|
+      \\tif err != nil {\\n32| \\t\\tlog.Print(err)\\n33| \\t\\treturn\\n34| \\t}\\n35|
+      \\tlog.Print(len(res.([]*User)))\\n36| }\\n37| \\n```\\n\\n## Result 3: github.com/tw93/Mole/cmd/analyze/main.go\\n\\nURL:
+      /r/github.com/tw93/Mole/-/blob/cmd/analyze/main.go\\n\\n```\\n55| \\tcase errors.Is(err,
+      flag.ErrHelp):\\n56| \\t\\t_, _ = fmt.Fprint(stdout, usageText)\\n57| \\t\\treturn
+      0, false\\n58| \\tcase err != nil:\\n59| \\t\\t_, _ = fmt.Fprintln(stderr, err)\\n60|
+      \\t\\t_, _ = fmt.Fprintln(stderr, \\\"Use 'mo analyze --help' for usage information\\\")\\n61|
+      \\t\\treturn 1, false\\n62| \\t}\\n63| \\treturn 0, true\\n64| }\\n65|  func
+      main() {\\n66| func main() {\\n67| \\tif code, keepGoing := parseArgs(os.Args[1:],
+      os.Stdout, os.Stderr); !keepGoing {\\n68| \\t\\tos.Exit(code)\\n69| \\t}\\n70|
+      \\n71| \\tabs, isOverview, err := resolveScanTarget(os.Getenv(\\\"MO_ANALYZE_PATH\\\"),
+      flag.Args())\\n72| \\tif err != nil {\\n73| \\t\\tfmt.Fprintln(os.Stderr, err)\\n74|
+      \\t\\tos.Exit(1)\\n75| \\t}\\n```\\n\\n```\\n1| //go:build darwin\\n2|  package
+      main\\n3| package main\\n4| \\n5| import (\\n6| \\t\\\"context\\\"\\n7| \\t\\\"errors\\\"\\n8|
+      \\t\\\"flag\\\"\\n9| \\t\\\"fmt\\\"\\n10| \\t\\\"io\\\"\\n11| \\t\\\"os\\\"\\n12|
+      \\t\\\"os/exec\\\"\\n```\\n\\n```\\n40| `\\n41| \\n42| // parseArgs applies
+      Mole's CLI conventions to the flag package: help goes to\\n43| // stdout and
+      exits 0, and an unknown flag goes to stderr and exits 1 the way\\n44| // every
+      bash subcommand does, rather than the flag package's stderr-and-2.\\n45| //
+      It returns the exit code and whether main should keep running.\\n46| func parseArgs(args
+      []string, stdout, stderr io.Writer) (int, bool) {\\n47| \\tflag.CommandLine.Init(\\\"mo
+      analyze\\\", flag.ContinueOnError)\\n48| \\t// Parse must not print: this function
+      decides which stream each message\\n49| \\t// belongs on, and the default handler
+      writes usage to stderr for both.\\n50|  \\tflag.CommandLine.Usage = func() {}\\n51|
+      \\tflag.CommandLine.Usage = func() {}\\n52| \\n53| \\terr := flag.CommandLine.Parse(args)\\n54|
+      \\tswitch {\\n55| \\tcase errors.Is(err, flag.ErrHelp):\\n56| \\t\\t_, _ = fmt.Fprint(stdout,
+      usageText)\\n57| \\t\\treturn 0, false\\n58| \\tcase err != nil:\\n59| \\t\\t_,
+      _ = fmt.Fprintln(stderr, err)\\n60| \\t\\t_, _ = fmt.Fprintln(stderr, \\\"Use
+      'mo analyze --help' for usage information\\\")\\n```\\n\\n```\\n255| \\t}\\n256|
+      \\tctx, cancel := context.WithTimeout(context.Background(), openCommandTimeout)\\n257|
+      \\tdefer cancel()\\n258| \\targs := []string{path}\\n259| \\tif reveal {\\n260|
+      \\t\\targs = []string{\\\"-R\\\", path}\\n261| \\t}\\n262| \\treturn exec.CommandContext(ctx,
+      \\\"open\\\", args...).Run()\\n263| }\\n264| \\n265|  func safePreview(path
+      string) error {\\n266| func safePreview(path string) error {\\n267| \\tif err
+      := validatePath(path); err != nil {\\n268| \\t\\treturn err\\n269| \\t}\\n270|
+      \\tctx, cancel := context.WithTimeout(context.Background(), openCommandTimeout)\\n271|
+      \\tdefer cancel()\\n272| \\treturn exec.CommandContext(ctx, \\\"open\\\", path).Run()\\n273|
+      }\\n274| \\n```\\n\\n```\\n206| \\t}\\n207| \\n208| \\tentries = append(entries,
+      systemOverviewRoots()...)\\n209| \\tentries = append(entries, mountedVolumeOverviewEntries()...)\\n210|
+      \\n211| \\t// Hidden space insights: paths that silently accumulate disk usage.\\n212|
+      \\tentries = append(entries, insightEntries...)\\n213| \\n214| \\treturn entries\\n215|
+      }\\n216|  func systemOverviewRoots() []dirEntry {\\n217| func systemOverviewRoots()
+      []dirEntry {\\n218| \\treturn []dirEntry{\\n219| \\t\\t{Name: \\\"Applications\\\",
+      Path: \\\"/Applications\\\", IsDir: true, Size: -1},\\n220| \\t\\t{Name: \\\"System
+      Library\\\", Path: \\\"/Library\\\", IsDir: true, Size: -1},\\n221| \\t}\\n222|
+      }\\n223| \\n224| func sumKnownEntrySizes(entries []dirEntry) int64 {\\n225|
+      \\tvar total int64\\n226| \\tfor _, entry := range entries {\\n```\\n\\n```\\n176|
+      \\n177| \\t// Try to peek last total files for progress bar, even if cache is
+      stale\\n178| \\tif !isOverview {\\n179| \\t\\tif total, err := peekCacheTotalFiles(path);
+      err == nil && total > 0 {\\n180| \\t\\t\\tm.lastTotalFiles = total\\n181| \\t\\t}\\n182|
+      \\t}\\n183| \\n184| \\treturn m\\n185| }\\n186|  func createOverviewEntries()
+      []dirEntry {\\n187| func createOverviewEntries() []dirEntry {\\n188| \\treturn
+      createOverviewEntriesWithInsights(createInsightEntries())\\n189| }\\n190| \\n191|
+      func createOverviewEntriesWithInsights(insightEntries []dirEntry) []dirEntry
+      {\\n192| \\thome := os.Getenv(\\\"HOME\\\")\\n193| \\tentries := []dirEntry{}\\n194|
+      \\n195| \\t// Separate Home and ~/Library to avoid double counting.\\n196| \\tif
+      home != \\\"\\\" {\\n```\\n\\n```\\n97| \\tif target == \\\"\\\" {\\n98| \\t\\treturn
+      \\\"/\\\", true, nil\\n99| \\t}\\n100| \\n101| \\tabs, err := filepath.Abs(target)\\n102|
+      \\tif err != nil {\\n103| \\t\\treturn \\\"\\\", false, fmt.Errorf(\\\"cannot
+      resolve %q: %v\\\", target, err)\\n104| \\t}\\n105| \\treturn abs, false, nil\\n106|
+      }\\n107|  func runTUIMode(path string, isOverview bool) {\\n108| func runTUIMode(path
+      string, isOverview bool) {\\n109| \\tm := newModel(path, isOverview)\\n110|
+      \\tdefer m.cancelBackgroundCacheWrites(nil)\\n111| \\t// Warm overview cache
+      only when the user opens a specific directory.\\n112| \\t// Overview mode already
+      schedules the same measurements for the foreground UI;\\n113| \\t// running
+      the prefetcher there doubles the du/io workload on cold start.\\n114| \\tif
+      !isOverview {\\n115| \\t\\tprefetchCtx, prefetchCancel := context.WithTimeout(context.Background(),
+      30*time.Second)\\n116| \\t\\tdefer prefetchCancel()\\n117| \\t\\tm.startOverviewPrefetch(prefetchCtx)\\n```\\n\\n```\\n241|
+      }\\n242| \\n243| func hasPendingOverviewEntries(entries []dirEntry) bool {\\n244|
+      \\tfor _, entry := range entries {\\n245| \\t\\tif entry.Size < 0 {\\n246| \\t\\t\\treturn
+      true\\n247| \\t\\t}\\n248| \\t}\\n249| \\treturn false\\n250| }\\n251|  func
+      safeOpen(path string, reveal bool) error {\\n252| func safeOpen(path string,
+      reveal bool) error {\\n253| \\tif err := validatePath(path); err != nil {\\n254|
+      \\t\\treturn err\\n255| \\t}\\n256| \\tctx, cancel := context.WithTimeout(context.Background(),
+      openCommandTimeout)\\n257| \\tdefer cancel()\\n258| \\targs := []string{path}\\n259|
+      \\tif reveal {\\n260| \\t\\targs = []string{\\\"-R\\\", path}\\n261| \\t}\\n```\\n\\n```\\n121|
+      \\tfinal, err := p.Run()\\n122| \\tif finalModel, ok := final.(model); ok {\\n123|
+      \\t\\tm = finalModel\\n124| \\t}\\n125| \\tm.stopMeasurementsForExit()\\n126|
+      \\tif err != nil {\\n127| \\t\\tfmt.Fprintf(os.Stderr, \\\"analyzer error: %v\\\\n\\\",
+      err)\\n128| \\t\\tos.Exit(1)\\n129| \\t}\\n130| }\\n131|  func newModel(path
+      string, isOverview bool) model {\\n132| func newModel(path string, isOverview
+      bool) model {\\n133| \\tvar filesScanned, dirsScanned, bytesScanned int64\\n134|
+      \\tcurrentPath := &atomic.Value{}\\n135| \\tcurrentPath.Store(\\\"\\\")\\n136|
+      \\tvar diskFreeBytes int64\\n137| \\tvar stat syscall.Statfs_t\\n138| \\tif
+      err := syscall.Statfs(path, &stat); err == nil {\\n139| \\t\\tdiskFreeBytes
+      = int64(stat.Bavail) * int64(stat.Bsize)\\n140| \\t}\\n141| \\n```\\n\\n```\\n213|
+      \\n214| \\treturn entries\\n215| }\\n216| \\n217| func systemOverviewRoots()
+      []dirEntry {\\n218| \\treturn []dirEntry{\\n219| \\t\\t{Name: \\\"Applications\\\",
+      Path: \\\"/Applications\\\", IsDir: true, Size: -1},\\n220| \\t\\t{Name: \\\"System
+      Library\\\", Path: \\\"/Library\\\", IsDir: true, Size: -1},\\n221| \\t}\\n222|
+      }\\n223|  func sumKnownEntrySizes(entries []dirEntry) int64 {\\n224| func sumKnownEntrySizes(entries
+      []dirEntry) int64 {\\n225| \\tvar total int64\\n226| \\tfor _, entry := range
+      entries {\\n227| \\t\\tif entry.Size > 0 {\\n228| \\t\\t\\ttotal += entry.Size\\n229|
+      \\t\\t}\\n230| \\t}\\n231| \\treturn total\\n232| }\\n233| \\n```\\n\\n```\\n223|
+      \\n224| func sumKnownEntrySizes(entries []dirEntry) int64 {\\n225| \\tvar total
+      int64\\n226| \\tfor _, entry := range entries {\\n227| \\t\\tif entry.Size >
+      0 {\\n228| \\t\\t\\ttotal += entry.Size\\n229| \\t\\t}\\n230| \\t}\\n231| \\treturn
+      total\\n232| }\\n233|  func nextPendingOverviewIndex(entries []dirEntry) int
+      {\\n234| func nextPendingOverviewIndex(entries []dirEntry) int {\\n235| \\tfor
+      i, entry := range entries {\\n236| \\t\\tif entry.Size < 0 {\\n237| \\t\\t\\treturn
+      i\\n238| \\t\\t}\\n239| \\t}\\n240| \\treturn -1\\n241| }\\n242| \\n243| func
+      hasPendingOverviewEntries(entries []dirEntry) bool {\\n```\\n\\n```\\n232| }\\n233|
+      \\n234| func nextPendingOverviewIndex(entries []dirEntry) int {\\n235| \\tfor
+      i, entry := range entries {\\n236| \\t\\tif entry.Size < 0 {\\n237| \\t\\t\\treturn
+      i\\n238| \\t\\t}\\n239| \\t}\\n240| \\treturn -1\\n241| }\\n242|  func hasPendingOverviewEntries(entries
+      []dirEntry) bool {\\n243| func hasPendingOverviewEntries(entries []dirEntry)
+      bool {\\n244| \\tfor _, entry := range entries {\\n245| \\t\\tif entry.Size
+      < 0 {\\n246| \\t\\t\\treturn true\\n247| \\t\\t}\\n248| \\t}\\n249| \\treturn
+      false\\n250| }\\n251| \\n252| func safeOpen(path string, reveal bool) error
+      {\\n```\\n\\n```\\n34|   -h, --help      Show this help message\\n35| \\n36|
+      Examples:\\n37|   mo analyze                 Machine-wide overview\\n38|   mo
+      analyze ~/Library       Scan one directory\\n39|   mo analyze --json /Volumes
+      Machine-readable output\\n40| `\\n41| \\n42| // parseArgs applies Mole's CLI
+      conventions to the flag package: help goes to\\n43| // stdout and exits 0, and
+      an unknown flag goes to stderr and exits 1 the way\\n44|  // It returns the
+      exit code and whether main should keep running.\\n45| // It returns the exit
+      code and whether main should keep running.\\n46| func parseArgs(args []string,
+      stdout, stderr io.Writer) (int, bool) {\\n47| \\tflag.CommandLine.Init(\\\"mo
+      analyze\\\", flag.ContinueOnError)\\n48| \\t// Parse must not print: this function
+      decides which stream each message\\n49| \\t// belongs on, and the default handler
+      writes usage to stderr for both.\\n50| \\tflag.CommandLine.SetOutput(io.Discard)\\n51|
+      \\tflag.CommandLine.Usage = func() {}\\n52| \\n53| \\terr := flag.CommandLine.Parse(args)\\n54|
+      \\tswitch {\\n```\\n\\n\",\"tool_call_id\":\"chatcmpl-tool-95bb6ed2d820253d\",\"role\":\"tool\"}],\"model\":\"prism-flash\",\"max_tokens\":10000,\"stream_options\":{\"include_usage\":true},\"tool_choice\":\"auto\",\"tools\":[{\"function\":{\"name\":\"bash\",\"strict\":false,\"description\":\"Execute
+      shell commands; long-running commands automatically move to background and return
+      a shell ID.\\n\\n<cross_platform>\\nUses mvdan/sh interpreter (Bash-compatible
+      on all platforms including Windows).\\nUse forward slashes for paths: \\\"ls
+      C:/foo/bar\\\" not \\\"ls C:\\\\foo\\\\bar\\\".\\nCommon shell builtins and
+      core utils available on Windows.\\n</cross_platform>\\n\\n<execution_steps>\\n1.
+      Directory Verification: If creating directories/files, use LS tool to verify
+      parent exists\\n2. Security Check: Dangerous commands (alias, aria2c, axel,
+      chrome, curl, curlie, firefox, http-prompt, httpie, links, lynx, nc, safari,
+      scp, ssh, telnet, w3m, wget, xh, doas, su, sudo, env, eval, nohup, xargs, apk,
+      apt, apt-cache, apt-get, dnf, dpkg, emerge, home-manager, makepkg, opkg, pacman,
+      paru, pkg, pkg_add, pkg_delete, portage, rpm, yay, yum, zypper, at, batch, chkconfig,
+      crontab, fdisk, mkfs, mount, parted, service, systemctl, umount, firewall-cmd,
+      ifconfig, ip, iptables, netstat, pfctl, route, ufw) require explicit user approval
+      with a warning popup in normal mode; YOLO mode blocks them without asking; Sysadmin
+      mode approves them without asking. Safe read-only commands always execute without
+      prompts\\n3. Command Execution: Execute with proper quoting, capture output\\n4.
+      Auto-Background: Commands exceeding 1 minute (default, configurable via `auto_background_after`)
+      automatically move to background and return shell ID\\n5. Output Processing:
+      Truncate if exceeds 30000 characters. The truncation marker names a file holding
+      the complete output - read it with the view tool when the omitted middle matters\\n6.
+      Return Result: Include errors, metadata with <cwd></cwd> tags\\n</execution_steps>\\n\\n<usage_notes>\\n-
+      Command required, working_dir optional (defaults to current directory)\\n- IMPORTANT:
+      Use Grep/Glob/Agent tools instead of 'find'/'grep'. Use View/LS tools instead
+      of 'cat'/'head'/'tail'/'ls'\\n- Chain with ';' or '&&', avoid newlines except
+      in quoted strings\\n- Each command runs in independent shell (no state persistence
+      between calls)\\n- Prefer absolute paths over 'cd' (use 'cd' only if user explicitly
+      requests)\\n- Run privileged commands with plain `sudo`, never `sudo -n`: the
+      user can approve with Touch ID or another PAM method, and without one sudo fails
+      at once (\\\"a terminal is required\\\") instead of hanging. Each command authenticates
+      separately\\n</usage_notes>\\n\\n<background_execution>\\n- Set run_in_background=true
+      to run commands in a separate background shell\\n- Returns a shell ID for managing
+      the background process\\n- Backgrounding buys you the time the command takes,
+      so spend it: start the job, then keep working\\n- Do NOT call job_output right
+      after starting a job. It returns the output so far, and a job that just started
+      has printed nothing\\n- Call job_output once the job's result is the next thing
+      you need, or once you have run out of other work\\n- job_output with wait=true
+      blocks until the job finishes or 2 minutes pass, giving back the time you just
+      bought; only wait when waiting is the useful thing to do\\n- A command that
+      auto-backgrounds on the timeout behaves the same way: it is still running, so
+      keep working unless you need its result now\\n- Use job_kill tool to terminate
+      a background shell\\n- Use job_list to find the ID of a background shell you
+      no longer have\\n- IMPORTANT: NEVER use `&` at the end of commands to run in
+      background - use run_in_background parameter instead\\n- Commands that should
+      run in background:\\n  * Long-running servers (e.g., `npm start`, `python -m
+      http.server`, `node server.js`)\\n  * Watch/monitoring tasks (e.g., `npm run
+      watch`, `tail -f logfile`)\\n  * Continuous processes that don't exit on their
+      own\\n  * Any command expected to run indefinitely\\n- Commands that should
+      NOT run in background:\\n  * Build commands (e.g., `npm run build`, `go build`)\\n
+      \ * Test suites (e.g., `npm test`, `pytest`)\\n  * Git operations\\n  * File
+      operations\\n  * Short-lived scripts\\n</background_execution>\\n\\n<git_message_quality>\\nThese
+      rules apply whenever creating or updating commit messages, PR titles, or PR
+      bodies:\\n\\n- Messages MUST be understandable to someone unfamiliar with the
+      codebase.\\n- Before creating or updating a message, verify this litmus test:
+      a new contributor reading only the commit message or PR title/body should understand
+      what problem this solves, why it matters, and the impact without opening files,
+      reading the diff, or knowing internal code names.\\n- Avoid code identifiers,
+      filenames, function names, and implementation details unless they are necessary
+      for understanding the user-facing impact.\\n- Bad: \\\"Add NameFromHex with
+      sync.Once lazy init\\\"\\n- Good: \\\"Improve color name lookup performance
+      while keeping startup fast\\\"\\n</git_message_quality>\\n\\n<commit_messages>\\nCommit
+      messages are for future readers scanning history. Before committing:\\n\\n-
+      Follow <git_message_quality>.\\n- Draft a concise 1-2 sentence message focusing
+      on why the change exists and what outcome it enables, not a list of files or
+      implementation details.\\n- Use clear, accurate verbs (\\\"add\\\"=new capability,
+      \\\"update\\\"=enhancement, \\\"fix\\\"=bug fix) and avoid generic messages.\\n-
+      The first line MUST be under 72 characters.\\n- Add a body only when it is needed
+      to explain the reasoning, tradeoffs, or important context; wrap body lines at
+      72 characters.\\n- If the change is internal-only, still describe the benefit
+      or maintenance outcome rather than naming private code.\\n- Bad: \\\"fix: nil
+      pointer in session.go\\\"\\n- Good: \\\"fix: prevent session loading from crashing
+      on missing metadata\\\"\\n- Bad: \\\"refactor: move PromptBuilder into internal/agent\\\"\\n-
+      Good: \\\"refactor: make prompt assembly easier to maintain\\\"\\n</commit_messages>\\n\\n<git_commits>\\nWhen
+      user asks to create git commit:\\n\\n1. Single message with three tool_use blocks
+      (IMPORTANT for speed):\\n   - git status (untracked files)\\n   - git diff (staged/unstaged
+      changes)\\n   - git log (recent commit message style)\\n\\n2. Add relevant untracked
+      files to staging. Don't commit files already modified at conversation start
+      unless relevant.\\n\\n3. Analyze staged changes in <commit_analysis> tags:\\n
+      \  - List changed/added files, summarize nature (feature/enhancement/bug fix/refactoring/test/docs)\\n
+      \  - Brainstorm purpose/motivation, assess project impact, check for sensitive
+      info\\n   - Don't use tools beyond the context of git\\n\\n4. Draft a commit
+      message:\\n   - Follow <commit_messages>\\n   - Review draft against the litmus
+      test before committing\\n\\n5. Create commit with attribution using HEREDOC:\\n
+      \  git commit -m \\\"$(cat &lt;&lt;'EOF'\\nCommit message here.\\n\\n\\n\U0001F498
+      Generated with Crush\\n\\n\\n\\nCo-Authored-By: Crush <crush@charm.land>\\n\\nEOF\\n)\\\"\\n\\n6.
+      If pre-commit hook fails, retry ONCE. If fails again, hook preventing commit.
+      If succeeds but files modified, MUST amend.\\n\\n7. Run git status to verify.\\n\\nNotes:
+      Use \\\"git commit -am\\\" when possible, don't stage unrelated files, NEVER
+      update config, don't push, no -i flags, no empty commits, return empty response,
+      when rebasing always use -m.\\n</git_commits>\\n\\n<pull_requests>\\n\\n\\nWhen
+      user asks you to create or update a PR:\\n\\n1. Single message with multiple
+      tool_use blocks (VERY IMPORTANT for speed):\\n   - git status (untracked files)\\n
+      \  - git diff (staged/unstaged changes)\\n   - Check if branch tracks remote
+      and is up to date\\n   - git log and 'git diff main...HEAD' (full commit history
+      from main divergence)\\n\\n2. Create new branch if needed\\n\\n3. Commit changes
+      if needed\\n\\n4. Push to remote with -u flag if needed\\n\\n5. Analyze changes
+      in <pr_analysis> tags:\\n   - List commits since diverging from main\\n   -
+      Summarize nature of changes\\n   - Brainstorm purpose/motivation\\n   - Assess
+      project impact\\n   - Don't use tools beyond git context\\n   - Check for sensitive
+      information\\n\\n6. Draft a PR message:\\n   - Follow <git_message_quality>\\n
+      \  - Draft concise (1-2 bullet points) PR summary focusing on \\\"why\\\"\\n
+      \  - Ensure summary reflects ALL changes since main divergence\\n   - Use clear,
+      concise language\\n   - Provide an accurate reflection of changes and purpose\\n
+      \  - Avoid generic summaries; messages should be thoughtful\\n   - Review draft
+      against the litmus test before creating or updating the PR\\n\\n7. Create PR
+      with gh pr create using HEREDOC:\\n   gh pr create --title \\\"title\\\" --body
+      \\\"$(cat &lt;&lt;'EOF'\\n\\n<summary>\\n\\n\U0001F498 Generated with Crush\\n\\nEOF\\n)\\\"\\n\\nImportant:\\n\\n-
+      Return empty response - user sees gh output\\n- Never update git config\\n</pull_requests>\\n\\n<examples>\\nGood:
+      pytest /foo/bar/tests\\nBad: cd /foo/bar && pytest tests\\n</examples>\\n\",\"parameters\":{\"properties\":{\"auto_background_after\":{\"description\":\"Seconds
+      to wait before automatically moving the command to a background job (default:
+      60)\",\"type\":\"integer\"},\"command\":{\"description\":\"The command to execute\",\"type\":\"string\"},\"description\":{\"description\":\"A
+      brief description of what the command does, try to keep it under 30 characters
+      or so\",\"type\":\"string\"},\"run_in_background\":{\"description\":\"Set to
+      true (boolean) to run this command in the background. Use job_output to read
+      the output later.\",\"type\":\"boolean\"},\"working_dir\":{\"description\":\"The
+      working directory to execute the command in (defaults to current directory)\",\"type\":\"string\"}},\"required\":[\"description\",\"command\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"download\",\"strict\":false,\"description\":\"Download
+      a URL directly to a local file (binary-safe, streaming, max 600s timeout); overwrites
+      without warning. For reading content into context use fetch.\\n\",\"parameters\":{\"properties\":{\"file_path\":{\"description\":\"The
+      local file path where the downloaded content should be saved\",\"type\":\"string\"},\"timeout\":{\"description\":\"Optional
+      timeout in seconds (max 600)\",\"type\":\"integer\"},\"url\":{\"description\":\"The
+      URL to download from\",\"type\":\"string\"}},\"required\":[\"url\",\"file_path\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"edit\",\"strict\":false,\"description\":\"Edit
+      a file by exact find-and-replace; can also create or delete content. If old_string
+      differs from the file only in whitespace, the matching lines are still edited
+      and new_string is re-indented to the file's style; the response says when this
+      happened, so verify the result. For whole-function/method/type replacements
+      prefer `lsp_replace_symbol` (no whitespace matching needed). For renames prefer
+      `lsp_rename` (semantic, cross-file). For large edits use write.\\n\",\"parameters\":{\"properties\":{\"file_path\":{\"description\":\"The
+      absolute path to the file to modify\",\"type\":\"string\"},\"new_string\":{\"description\":\"The
+      text to replace it with\",\"type\":\"string\"},\"old_string\":{\"description\":\"The
+      text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
+      all occurrences of old_string (default false)\",\"type\":\"boolean\"}},\"required\":[\"file_path\",\"old_string\",\"new_string\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"multiedit\",\"strict\":false,\"description\":\"Apply
+      multiple find-and-replace edits to a single file in one operation; edits run
+      sequentially. Prefer over edit for multiple changes to the same file. Same exact-match
+      rules as edit apply.\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
+      of edit operations to perform sequentially on the file\",\"items\":{\"properties\":{\"new_string\":{\"description\":\"The
+      text to replace it with\",\"type\":\"string\"},\"old_string\":{\"description\":\"The
+      text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
+      all occurrences of old_string (default false).\",\"type\":\"boolean\"}},\"required\":[\"old_string\",\"new_string\"],\"type\":\"object\"},\"type\":\"array\"},\"file_path\":{\"description\":\"The
+      absolute path to the file to modify\",\"type\":\"string\"}},\"required\":[\"file_path\",\"edits\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"fetch\",\"strict\":false,\"description\":\"Fetch
+      raw content from a URL as text, markdown, or html (max 100KB); no AI processing.
+      For analysis or extraction use agentic_fetch.\\n\",\"parameters\":{\"properties\":{\"format\":{\"description\":\"The
+      format to return the content in (text, markdown, or html)\",\"type\":\"string\"},\"timeout\":{\"description\":\"Optional
+      timeout in seconds (max 120)\",\"type\":\"integer\"},\"url\":{\"description\":\"The
+      URL to fetch content from\",\"type\":\"string\"}},\"required\":[\"url\",\"format\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"glob\",\"strict\":false,\"description\":\"Find
+      files by name/pattern (glob syntax), sorted by modification time; max 100 results;
+      skips hidden files. Use grep to search file contents.\\n\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"The
+      directory to search in. Defaults to the current working directory.\",\"type\":\"string\"},\"pattern\":{\"description\":\"The
+      glob pattern to match files against\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"grep\",\"strict\":false,\"description\":\"Search
+      file contents by regex or literal text; returns matching file paths sorted by
+      modification time (max 100); respects .gitignore. Use glob to filter by filename,
+      not contents.\\n\",\"parameters\":{\"properties\":{\"include\":{\"description\":\"File
+      pattern to include in the search (e.g. \\\"*.js\\\", \\\"*.{ts,tsx}\\\")\",\"type\":\"string\"},\"literal_text\":{\"description\":\"If
+      true, the pattern will be treated as literal text with special regex characters
+      escaped. Default is false.\",\"type\":\"boolean\"},\"path\":{\"description\":\"The
+      directory to search in. Defaults to the current working directory.\",\"type\":\"string\"},\"pattern\":{\"description\":\"The
+      regex pattern to search for in file contents\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"ls\",\"strict\":false,\"description\":\"List
+      files and directories as a tree; skips hidden files and common system dirs;
+      max 1000 files. Use glob to find files by pattern, grep to search contents.\\n\",\"parameters\":{\"properties\":{\"depth\":{\"description\":\"The
+      maximum depth to traverse\",\"type\":\"integer\"},\"ignore\":{\"description\":\"List
+      of glob patterns to ignore\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"path\":{\"description\":\"The
+      path to the directory to list (defaults to current working directory)\",\"type\":\"string\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"sourcegraph\",\"strict\":false,\"description\":\"Search
+      code across public GitHub repositories via Sourcegraph; supports regex, language/repo/file
+      filters, and symbol search (max 20 results). Only searches public repos.\\n\",\"parameters\":{\"properties\":{\"context_window\":{\"description\":\"The
+      context around the match to return (default: 10 lines)\",\"type\":\"integer\"},\"count\":{\"description\":\"Optional
+      number of results to return (default: 10, max: 20)\",\"type\":\"integer\"},\"query\":{\"description\":\"The
+      Sourcegraph search query\",\"type\":\"string\"},\"timeout\":{\"description\":\"Optional
+      timeout in seconds (max 120)\",\"type\":\"integer\"}},\"required\":[\"query\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"view\",\"strict\":false,\"description\":\"Read
+      a file by path with line numbers; supports offset and line limit (default 200,
+      max 200KB returned file content section); renders images (PNG, JPEG, GIF, WebP);
+      use ls for directories.\\n\",\"parameters\":{\"properties\":{\"file_path\":{\"description\":\"The
+      path to the file to read\",\"type\":\"string\"},\"limit\":{\"description\":\"The
+      number of lines to read (defaults to 200)\",\"type\":\"integer\"},\"offset\":{\"description\":\"The
+      line number to start reading from (0-based)\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"name\":\"write\",\"strict\":false,\"description\":\"Create
+      or overwrite a file with given content; auto-creates parent dirs. Cannot append.
+      Read the file first to avoid conflicts. For surgical changes use edit or multiedit.\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"The
+      content to write to the file\",\"type\":\"string\"},\"file_path\":{\"description\":\"The
+      path to the file to write\",\"type\":\"string\"}},\"required\":[\"file_path\",\"content\"],\"type\":\"object\"}},\"type\":\"function\"}],\"stream\":true}"
+    headers:
+      Accept:
+      - application/json
+      Content-Type:
+      - application/json
+      User-Agent:
+      - Charm-Crush/devel (https://charm.land/crush)
+    url: https://hyper.charm.land/v1/chat/completions
+    method: POST
+  response:
+    proto: HTTP/2.0
+    proto_major: 2
+    proto_minor: 0
+    content_length: -1
+    uncompressed: true
+    body: |+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"The"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" search returned results."},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":" Let me summarize conc"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"reasoning_content":"isely for the user."},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"Found 30"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"+"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" matches for"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" `func main` in Go"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" repos,"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" top results:\n\n1"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":". **github"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":".com/zeromicro/"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"zero-examples**"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" — `servicegroup/main.go"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":":40"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"`:"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" starts"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" a `"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"ServiceGroup` with morning"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"/evening HTTP"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" services on"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" ports"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" 8080"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"/8081.\n"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"2. **github.com/"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"zeromicro/zero-ex"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"amples** — `mapreduce"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"/deadlock/main.go:"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"15`: demonstrates"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" `mr.MapReduce` with"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" a pipeline"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" that intentionally om"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"its `writer.Write`.\n3"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":". **github.com/t"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"w93/Mole**"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" — `cmd/analyze/main"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":".go:66"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"`: macOS disk"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" analyzer entry"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"point"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":","},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" parses CLI"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" args then launches"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" a"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" Bubble"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":"tea"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" TUI.\n\nWant"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" me to search"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" a specific repo or refine"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{"content":" the query?"},"finish_reason":null}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+      data: {"id":"chatcmpl-b20bc61bffc0f28c29794596","object":"chat.completion.chunk","created":1796497957,"model":"prism-flash","choices":[],"usage":{"prompt_tokens":13436,"completion_tokens":174,"total_tokens":13610,"prompt_tokens_details":{"cached_tokens":8192},"completion_tokens_details":{"reasoning_tokens":15},"cost":{"usd":0.00255343808,"hypercredits":0.0510687616}}}
+
+      data: [DONE]
+
+    headers:
+      Content-Type:
+      - text/event-stream
+    status: 200 OK
+    code: 200
+    duration: 1.128135042s
