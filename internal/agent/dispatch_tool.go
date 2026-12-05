@@ -540,7 +540,7 @@ func (c *coordinator) dispatchableAgentIDs() []string {
 	return ids
 }
 
-// dispatchableRuntime reports whether dispatch_agent can serve runtime.
+// dispatchableRuntime reports whether agent_dispatch can serve runtime.
 func dispatchableRuntime(runtime string) bool {
 	return runtime == config.AgentRuntimeBuiltin || runtime == config.AgentRuntimeA2A
 }
@@ -569,7 +569,7 @@ func (c *coordinator) resolveDispatchAgent(id string) (config.Agent, string) {
 		return refuse("agent %q is a %q agent, not a dispatch agent", id, agentCfg.Role)
 	}
 	if !dispatchableRuntime(agentCfg.Runtime) {
-		return refuse("agent %q runs on the %q runtime, which dispatch_agent cannot serve", id, agentCfg.Runtime)
+		return refuse("agent %q runs on the %q runtime, which agent_dispatch cannot serve", id, agentCfg.Runtime)
 	}
 	// A bad external definition loads but fails closed here (#434): the
 	// reason is the one the load warned with.
