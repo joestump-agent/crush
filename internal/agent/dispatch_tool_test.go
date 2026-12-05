@@ -1571,6 +1571,39 @@ func TestDispatchEnforcementFromConfig(t *testing.T) {
 		"the agent's ladder matches the watchdog's kill settings")
 }
 
+// agent_dispatch's workspace parameter routes the call (#600). The
+// dispatch tests above drive dispatchIsolated through a test shim; this
+// one goes through the production tool: "isolated" cuts a worktree and
+// answers with the running handle, marked isolated under the label it
+// answers to; an unknown workspace is refused; and a model override is
+// refused on the isolated route, where the agent definition picks it.
+func TestAgentDispatchRoutesIsolatedWorkspace(t *testing.T) {
+	c, env := newDispatchToolEnv(t, &dispatchTestAgent{
+		model:  dispatchTestModel(),
+		result: &fantasy.AgentResult{Response: fantasy.Response{Content: fantasy.ResponseContent{fantasy.TextContent{Text: "done"}}}},
+	})
+	tool, err := c.agentDispatchTool(t.Context(), config.AgentCoder)
+	require.NoError(t, err)
+
+	resp := runDispatchToolCallAs(t, tool, AgentDispatchParams{Prompt: "p", Label: "tester", Workspace: "elsewhere"}, "call-bad-workspace")
+	require.True(t, resp.IsError)
+	require.Contains(t, resp.Content, `invalid workspace "elsewhere"`)
+
+	resp = runDispatchToolCallAs(t, tool, AgentDispatchParams{Prompt: "p", Label: "tester", Workspace: WorkspaceIsolated, Model: "other-model"}, "call-model")
+	require.True(t, resp.IsError)
+	require.Contains(t, resp.Content, "do not apply to an isolated or external dispatch")
+	require.Zero(t, dispatchBranchCount(t, env.workingDir), "a refused call provisions nothing")
+
+	resp = runDispatchToolCallAs(t, tool, AgentDispatchParams{Prompt: "p", Label: "Tester", Workspace: WorkspaceIsolated}, "call-isolated")
+	handle := decodeDispatchHandle(t, resp)
+	require.Equal(t, "tester", handle.Handle, "the handle is the label, slugged")
+	require.NotEmpty(t, handle.Branch, "an isolated dispatch runs on a worktree branch of its own")
+	require.Equal(t, 1, dispatchBranchCount(t, env.workingDir))
+	var meta AgentDispatchResponseMetadata
+	require.NoError(t, json.Unmarshal([]byte(resp.Metadata), &meta))
+	require.Equal(t, AgentDispatchResponseMetadata{Label: "tester", Workspace: WorkspaceIsolated}, meta)
+}
+
 // #433: the dispatch tool's schema names every agent a call may run —
 // the worker plus each enabled user dispatch agent, never the main or
 // task agents — and stamps the configured default into the description.
