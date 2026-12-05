@@ -100,48 +100,26 @@ func TestCancelDispatchScopedToCallerSession(t *testing.T) {
 // foreign session's call refuses by dispatch_id and by handle, a call
 // with no session behind it refuses outright instead of falling through
 // to the unscoped path, and the dispatching session's call kills the run.
-func TestCancelDispatchToolScopedToCallerSession(t *testing.T) {
-	tests := []struct {
-		name   string
-		params func(dispatch.DispatchResult) CancelDispatchParams
-	}{
-		{
-			name: "by dispatch id",
-			params: func(h dispatch.DispatchResult) CancelDispatchParams {
-				return CancelDispatchParams{DispatchID: h.DispatchID}
-			},
-		},
-		{
-			name: "by handle",
-			params: func(h dispatch.DispatchResult) CancelDispatchParams {
-				return CancelDispatchParams{Handle: "@" + h.Handle}
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c, agent, handle := dispatchForCancelTest(t)
-			tool := c.cancelDispatchTool()
+// agent_stop cancels an isolated dispatch by its label, and only from
+// the session that created it: another session's label resolves to no
+// isolated dispatch, so the call refuses without reaching the agent.
+func TestAgentStopScopedToCallerSession(t *testing.T) {
+	c, agent, handle := dispatchForCancelTest(t)
+	tool := c.agentStopTool()
 
-			resp := runToolAsSession(t, tool, CancelDispatchToolName, tt.params(handle), "dispatch-other-session")
-			require.True(t, resp.IsError, "a foreign session's cancel must refuse: %s", resp.Content)
-			require.Contains(t, resp.Content, "no dispatch")
-			require.Contains(t, resp.Content, "in this session")
-			require.Empty(t, agent.cancels())
+	resp := runToolAsSession(t, tool, AgentStopToolName, AgentStopParams{Label: handle.Handle}, "dispatch-other-session")
+	require.True(t, resp.IsError, "a foreign session's stop must refuse: %s", resp.Content)
+	require.Empty(t, agent.cancels())
+	entry, ok := c.dispatchRegistry().Get(handle.DispatchID)
+	require.True(t, ok)
+	require.Equal(t, dispatch.StatusRunning, entry.Status, "the dispatch keeps running")
 
-			resp = runToolWithoutSession(t, tool, CancelDispatchToolName, tt.params(handle))
-			require.True(t, resp.IsError, "a call with no session must refuse: %s", resp.Content)
-			require.Contains(t, resp.Content, "no calling session")
-			require.Empty(t, agent.cancels())
-
-			resp = runToolAsSession(t, tool, CancelDispatchToolName, tt.params(handle), "dispatch-parent-session")
-			require.False(t, resp.IsError, "unexpected tool error: %s", resp.Content)
-			require.Contains(t, resp.Content, "Canceling dispatched agent")
-			require.Equal(t, []string{handle.SessionID}, agent.cancels())
-			entry := waitTerminalDispatch(t, c, handle.DispatchID, dispatch.StatusKilled)
-			require.Equal(t, dispatch.ReasonCanceled, entry.Result.KilledReason)
-		})
-	}
+	resp = runToolAsSession(t, tool, AgentStopToolName, AgentStopParams{Label: handle.Handle}, "dispatch-parent-session")
+	require.False(t, resp.IsError, "unexpected tool error: %s", resp.Content)
+	require.Contains(t, resp.Content, "Canceling dispatched agent")
+	require.Equal(t, []string{handle.SessionID}, agent.cancels())
+	entry = waitTerminalDispatch(t, c, handle.DispatchID, dispatch.StatusKilled)
+	require.Equal(t, dispatch.ReasonCanceled, entry.Result.KilledReason)
 }
 
 // An empty caller is CancelDispatch's explicit unscoped path (#559), for a

@@ -554,7 +554,7 @@ func (f *wanderKillFixture) requireParentKilledDelivery(t *testing.T) SessionAge
 	}, 10*time.Second, 50*time.Millisecond, "the parent must receive the killed dispatch's terminal message")
 	run := f.main.lastRun()
 	require.Equal(t, f.parentSess.ID, run.SessionID)
-	require.True(t, run.HiddenUserMessage, "the terminal payload stays out of the chat UI")
+	require.NotNil(t, run.Report, "the terminal payload reaches the parent as a subagent report")
 	require.Contains(t, run.Prompt, "was killed")
 	require.Contains(t, run.Prompt, "preserved", "the payload must promise workspace preservation")
 	require.Contains(t, run.Prompt, "re-dispatch", "the payload must pose the re-dispatch decision")

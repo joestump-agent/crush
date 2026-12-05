@@ -188,21 +188,23 @@ func waitExternalTerminal(t *testing.T, c *coordinator, dispatchID string) dispa
 	return entry
 }
 
-// pendingDelivery returns the terminal message waiting for the parent:
-// the test coordinators have no main agent, so the delivery stays
-// pending where the test can read it.
+// pendingDelivery returns the terminal message delivered to the parent:
+// the test coordinators have no main agent to wake, so the report is
+// recorded in the parent transcript, where the test reads it.
 func pendingDelivery(t *testing.T, c *coordinator, parentSessionID string) string {
 	t.Helper()
 	var msg string
 	require.Eventually(t, func() bool {
-		c.liveDispatchMu.Lock()
-		defer c.liveDispatchMu.Unlock()
-		pending := c.pendingResults[parentSessionID]
-		if len(pending) == 0 {
+		msgs, err := c.messages.List(context.Background(), parentSessionID)
+		if err != nil {
 			return false
 		}
-		msg = pending[len(pending)-1].TerminalMessage()
-		return true
+		for _, m := range msgs {
+			for _, report := range m.SubAgentReports() {
+				msg = report.Output
+			}
+		}
+		return msg != ""
 	}, 10*time.Second, 10*time.Millisecond)
 	return msg
 }

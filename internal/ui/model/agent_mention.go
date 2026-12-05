@@ -157,7 +157,7 @@ func AgentCardAttachment(task workspace.AgentTask, terminal *dispatch.DispatchRe
 	if finished {
 		b.WriteString("Read-only agent card (the agent has finished; its session is not continuable — dispatch a new agent to continue this work).\n\n")
 	} else {
-		b.WriteString("Live agent card (address it mid-run with the message_agent tool or by leading your message with @handle).\n\n")
+		b.WriteString("Live agent card (address it mid-run with the agent_send tool or by leading your message with @handle).\n\n")
 	}
 	b.WriteString("Handle: @" + task.Handle + "\n")
 	if task.Role != "" {
@@ -254,7 +254,7 @@ func (m *UI) routeLeadingAgentHandle(prompt string, attachments []message.Attach
 		return nil, false, false
 	}
 	// Handles are stored slugged; resolve through the slug so the user's
-	// casing never matters, exactly like the message_agent tool path.
+	// casing never matters, exactly like the agent_send tool path.
 	handle = dispatch.HandleSlug(handle)
 	task, found := m.com.Workspace.AgentTaskByHandle(m.currentSessionID(), handle)
 	if !found {

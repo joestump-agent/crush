@@ -34,7 +34,7 @@ func addDispatchBlock(t *testing.T, m *UI, ws *inspectWorkspace, messageID, tool
 		Parts: []message.ContentPart{
 			message.ToolCall{
 				ID:       toolCallID,
-				Name:     agent.DispatchAgentToolName,
+				Name:     agent.AgentDispatchToolName,
 				Input:    `{"prompt":"implement the login form with validation"}`,
 				Finished: true,
 			},
@@ -128,7 +128,7 @@ func TestUpdatedToolEventFlipsDispatchCardTerminal(t *testing.T) {
 	require.NoError(t, err)
 	m.Update(pubsub.Event[message.Message]{
 		Type:    pubsub.CreatedEvent,
-		Payload: toolMsg(message.ToolResult{ToolCallID: inspectCallID, Name: agent.DispatchAgentToolName, Content: string(handleJSON)}),
+		Payload: toolMsg(message.ToolResult{ToolCallID: inspectCallID, Name: agent.AgentDispatchToolName, Content: string(handleJSON)}),
 	})
 	// The running handle alone is a static "working": without a live
 	// snapshot nothing proves the dispatch is still going, so the card
@@ -150,7 +150,7 @@ func TestUpdatedToolEventFlipsDispatchCardTerminal(t *testing.T) {
 		Type: pubsub.UpdatedEvent,
 		Payload: toolMsg(message.ToolResult{
 			ToolCallID: inspectCallID,
-			Name:       agent.DispatchAgentToolName,
+			Name:       agent.AgentDispatchToolName,
 			Content:    string(handleJSON),
 			Metadata:   string(terminalJSON),
 		}),

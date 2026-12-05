@@ -43,7 +43,7 @@ type forkState struct {
 
 	liveDispatchMu sync.Mutex
 	// dispatchReg, dispatchProvider and dispatchAgentBuilder are the
-	// dispatch_agent tool's collaborators: the registry of live handles,
+	// isolated agent_dispatch tool's collaborators: the registry of live handles,
 	// the worktree provider, and the builder a test substitutes for the
 	// agent a dispatch runs.
 	dispatchReg              *dispatch.AgentRegistry
@@ -51,7 +51,6 @@ type forkState struct {
 	dispatchProviderErr      error
 	dispatchAgentBuilder     func(context.Context, dispatchAgentOptions) (*dispatchAgent, error)
 	spawnDispatch            func(func())
-	pendingResults           map[string][]dispatch.DispatchResult
 	dispatchCollector        *dispatch.TodoCollector
 	liveDispatches           map[string]*liveDispatch
 	shuttingDown             atomic.Bool

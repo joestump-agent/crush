@@ -17,6 +17,8 @@ import (
 	"charm.land/fantasy"
 
 	"github.com/charmbracelet/crush/internal/agent/tools"
+	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/dispatch"
 	"github.com/charmbracelet/crush/internal/message"
 )
 
@@ -41,10 +43,28 @@ const (
 // interrupted instead.
 const stopForShutdown = "Crush is shutting down"
 
+// Workspace names describe where a dispatch runs. The shared workspace is
+// the parent's own checkout; an isolated one is a git worktree cut for the
+// dispatch, which the parent reviews with apply_dispatch or dismiss_dispatch.
+const (
+	WorkspaceShared   = "shared"
+	WorkspaceIsolated = "isolated"
+)
+
 type AgentDispatchParams struct {
 	Prompt string `json:"prompt" description:"The task for the subagent to perform"`
 	Label  string `json:"label" description:"A short label for this subagent's scope; the result returns the name to address it by"`
 	Access string `json:"access,omitempty" description:"\"read\" (default) for a subagent that can only inspect the codebase, or \"write\" for one that can also edit files"`
+	// Workspace selects where the subagent runs. "shared" (default) runs it
+	// in the parent's checkout; "isolated" cuts a git worktree for it and
+	// serves the run over the A2A host, so its report is a diff the parent
+	// keeps with apply_dispatch or discards with dismiss_dispatch.
+	Workspace string `json:"workspace,omitempty" description:"\"shared\" (default) runs the subagent in this checkout; \"isolated\" gives it its own git worktree and serves it over A2A, so its work lands as a diff you then keep (apply_dispatch) or discard (dismiss_dispatch)"`
+	// Agent names the agent definition an isolated dispatch runs on. Empty
+	// uses the configured default dispatch agent.
+	Agent  string   `json:"agent,omitempty" description:"Agent definition to run an isolated dispatch on. Omit to use the configured default agent"`
+	Skills []string `json:"skills,omitempty" description:"Names of skills to make available to an isolated subagent (default: all skills discovered in the workspace)"`
+	Branch string   `json:"branch,omitempty" description:"Base revision an isolated workspace is cut from (default: current branch)"`
 
 	// Model override. When none of these is given the subagent runs on the
 	// session's subagent model with its configured settings.
@@ -71,7 +91,11 @@ type AgentSendResponseMetadata struct {
 // call asked for it, with the provider resolved, so a resume after restart
 // runs on the same provider whatever the session's model is by then.
 type AgentDispatchResponseMetadata struct {
-	Label     string `json:"label"`
+	Label string `json:"label"`
+	// Workspace is where the dispatch runs; "isolized" marks a worktree
+	// dispatch whose result the parent reviews with apply_dispatch or
+	// dismiss_dispatch.
+	Workspace string `json:"workspace,omitempty"`
 	Model     string `json:"model,omitempty"`
 	Provider  string `json:"provider,omitempty"`
 	Reasoning string `json:"reasoning,omitempty"`
@@ -385,7 +409,7 @@ func (c *coordinator) agentDispatchTool(ctx context.Context, parentAgentID strin
 		return nil, err
 	}
 
-	return fantasy.NewParallelAgentTool(
+	tool := fantasy.NewParallelAgentTool(
 		AgentDispatchToolName,
 		strings.TrimSpace(agentDispatchToolDescription)+dispatchModelCatalog(c.cfg.Config()),
 		func(ctx context.Context, params AgentDispatchParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
@@ -394,6 +418,30 @@ func (c *coordinator) agentDispatchTool(ctx context.Context, parentAgentID strin
 			}
 			if strings.TrimSpace(params.Label) == "" {
 				return fantasy.NewTextErrorResponse("label is required"), nil
+			}
+
+			// An isolated workspace, or an agent definition on the a2a
+			// runtime, runs through the fork's dispatch path: a worktree
+			// and the A2A host for the former, the external card for the
+			// latter. The handle answers to the label.
+			switch params.Workspace {
+			case "", WorkspaceShared:
+			case WorkspaceIsolated:
+			default:
+				return fantasy.NewTextErrorResponse(fmt.Sprintf("invalid workspace %q: must be %q or %q", params.Workspace, WorkspaceShared, WorkspaceIsolated)), nil
+			}
+			if params.Workspace == WorkspaceIsolated || c.isExternalDispatchAgent(params.Agent) {
+				if params.Model != "" || params.Provider != "" || params.Reasoning != "" {
+					return fantasy.NewTextErrorResponse("model, provider and reasoning do not apply to an isolated or external dispatch; its agent definition picks the model"), nil
+				}
+				return c.dispatchIsolated(ctx, DispatchAgentParams{
+					Prompt: params.Prompt,
+					Agent:  params.Agent,
+					Skills: params.Skills,
+					Branch: params.Branch,
+					Handle: params.Label,
+					Role:   params.Label,
+				}, call)
 			}
 
 			agent, refusal := resolveSubAgent(agents, params.Access, readOnly)
@@ -473,7 +521,50 @@ func (c *coordinator) agentDispatchTool(ctx context.Context, parentAgentID strin
 				meta,
 			), nil
 		},
-	), nil
+	)
+	return &dispatchAgentTool{inner: tool, c: c}, nil
+}
+
+// isolatedDispatch resolves label to the isolated dispatch it names in
+// the parent's scope, if the fork's registry holds one under that handle.
+func (c *coordinator) isolatedDispatch(parentSessionID, label string) (dispatch.Entry, bool) {
+	handle := dispatch.HandleSlug(label)
+	entry, ok := c.dispatchRegistry().ByHandle(handle)
+	if !ok || !inScope(entry, parentSessionID) {
+		return dispatch.Entry{}, false
+	}
+	return entry, true
+}
+
+// sendToIsolated steers an isolated dispatch: the message is delivered over
+// the A2A host as the agent's next input while it keeps running, and its
+// reply streams back on the dispatch card rather than as a new report.
+func (c *coordinator) sendToIsolated(ctx context.Context, isolated dispatch.Entry, parentSessionID, label string, params AgentSendParams) (fantasy.ToolResponse, error) {
+	if params.switchesModel() {
+		return fantasy.NewTextErrorResponse("an isolated subagent keeps its agent definition's model; send a new dispatch to change it"), nil
+	}
+	if err := c.DeliverAgentMessage(ctx, AgentMessage{
+		SessionID:     isolated.SessionID,
+		FromSessionID: parentSessionID,
+		Text:          params.Message,
+	}); err != nil {
+		return fantasy.NewTextErrorResponse(err.Error()), nil
+	}
+	return fantasy.WithResponseMetadata(fantasy.NewTextResponse(fmt.Sprintf(
+		"Delivered to %q. It lands as the agent's next input while it keeps running; the answer streams back on its card.", label,
+	)+reportArrivesOnItsOwn), AgentSendResponseMetadata{Label: label}), nil
+}
+
+// isExternalDispatchAgent reports whether id names an agent definition on
+// the a2a runtime, which runs behind its remote card rather than in-process.
+// An unknown or empty id is not external; the dispatch path refuses it
+// with its own message.
+func (c *coordinator) isExternalDispatchAgent(id string) bool {
+	if id == "" {
+		return false
+	}
+	agentCfg, ok := c.cfg.Config().Agents[id]
+	return ok && agentCfg.Runtime == config.AgentRuntimeA2A
 }
 
 // runDispatched runs one generation of a subagent in the background, then
@@ -623,14 +714,13 @@ func (c *coordinator) reportDispatchResult(entry *dispatchedAgent, resp fantasy.
 		Failed: failed,
 		Model:  modelDisplayName(entry.runner().Model()),
 	}
-	c.deliverReport(entry.ParentSessionID, report)
+	c.deliverReport(context.Background(), entry.ParentSessionID, report)
 }
 
 // deliverReport folds report into sessionID's turn in progress or starts
 // one. If waking the session fails, the report is recorded anyway so it is
 // never lost.
-func (c *coordinator) deliverReport(sessionID string, report message.SubAgentReport) {
-	ctx := context.Background()
+func (c *coordinator) deliverReport(ctx context.Context, sessionID string, report message.SubAgentReport) {
 	if _, err := c.runReport(ctx, sessionID, report); err != nil {
 		slog.Error(
 			"Failed to wake the session with a report",
@@ -699,6 +789,12 @@ func (c *coordinator) agentSendTool() fantasy.AgentTool {
 			parentSessionID := tools.GetSessionFromContext(ctx)
 			if parentSessionID == "" {
 				return fantasy.ToolResponse{}, errors.New("session id missing from context")
+			}
+
+			// An isolated dispatch lives in the fork's registry, not the
+			// detached one: its message is a steer over the A2A host.
+			if isolated, ok := c.isolatedDispatch(parentSessionID, label); ok {
+				return c.sendToIsolated(ctx, isolated, parentSessionID, label, params)
 			}
 
 			key := dispatchKey(parentSessionID, label)
@@ -782,6 +878,18 @@ func (c *coordinator) agentStopTool() fantasy.AgentTool {
 			parentSessionID := tools.GetSessionFromContext(ctx)
 			if parentSessionID == "" {
 				return fantasy.ToolResponse{}, errors.New("session id missing from context")
+			}
+
+			// An isolated dispatch stops through the fork's cancel, which
+			// ends its run killed and preserves the worktree for the
+			// review decision.
+			if isolated, ok := c.isolatedDispatch(parentSessionID, label); ok {
+				if err := c.CancelDispatch(ctx, parentSessionID, isolated.ID); err != nil {
+					return fantasy.NewTextErrorResponse(err.Error()), nil
+				}
+				return fantasy.WithResponseMetadata(fantasy.NewTextResponse(fmt.Sprintf(
+					"Canceling dispatched agent %q. Its run ends killed; the workspace is preserved for the apply_dispatch or dismiss_dispatch decision.", label,
+				)), AgentDispatchResponseMetadata{Label: label, Workspace: WorkspaceIsolated}), nil
 			}
 
 			entry, ok := c.dispatched.Get(dispatchKey(parentSessionID, label))

@@ -680,7 +680,7 @@
         },
         "default_agent": {
           "type": "string",
-          "description": "Agent id dispatch_agent runs when the call names no agent; must be an enabled dispatch agent",
+          "description": "Agent id an isolated agent_dispatch runs when the call names no agent; must be an enabled dispatch agent",
           "default": "worker"
         }
       },
@@ -1272,11 +1272,6 @@
         "disable_subagents": {
           "type": "boolean",
           "description": "Prevent agents from starting subagents. Removes the agent, agent_dispatch, agent_send, agent_status, agent_stop, and agentic_fetch tools",
-          "default": false
-        },
-        "upstream_subagents": {
-          "type": "boolean",
-          "description": "Enable upstream's agent_dispatch/agent_send/agent_status/agent_stop subagent tools alongside dispatch_agent. Off by default until the two families are unified.",
           "default": false
         },
         "disable_default_providers": {

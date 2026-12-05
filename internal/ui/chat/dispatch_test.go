@@ -30,8 +30,8 @@ func newDispatchItem(t *testing.T, result *message.ToolResult) *DispatchToolMess
 	sty := styles.CharmtonePantera()
 	return NewDispatchToolMessageItem(&sty, message.ToolCall{
 		ID:       "call-dispatch-1",
-		Name:     agent.DispatchAgentToolName,
-		Input:    `{"prompt":"implement the login form with validation"}`,
+		Name:     agent.AgentDispatchToolName,
+		Input:    `{"prompt":"implement the login form with validation","workspace":"isolated"}`,
 		Finished: true,
 	}, result, false)
 }
@@ -42,7 +42,7 @@ func dispatchToolOpts(result *message.ToolResult, spinning bool) *ToolRenderOpts
 	return &ToolRenderOpts{
 		ToolCall: message.ToolCall{
 			ID:       "call-dispatch-1",
-			Name:     agent.DispatchAgentToolName,
+			Name:     agent.AgentDispatchToolName,
 			Input:    `{"prompt":"implement the login form with validation"}`,
 			Finished: true,
 		},

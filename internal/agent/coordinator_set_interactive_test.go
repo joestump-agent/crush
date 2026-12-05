@@ -33,7 +33,7 @@ func TestSetInteractiveRebuildsPalette(t *testing.T) {
 	c := newGateTestCoordinator(t, true)
 	require.True(t, coderToolNames(t, c)[tools.QuestionToolName],
 		"an interactive palette carries the question tool")
-	require.True(t, coderToolNames(t, c)[DispatchAgentToolName],
+	require.True(t, coderToolNames(t, c)[AgentDispatchToolName],
 		"an interactive palette carries the dispatch tool")
 
 	ctx := context.Background()
@@ -42,11 +42,11 @@ func TestSetInteractiveRebuildsPalette(t *testing.T) {
 	names := coderToolNames(t, c)
 	require.False(t, names[tools.QuestionToolName],
 		"a non-interactive palette drops the question tool")
-	require.False(t, names[DispatchAgentToolName],
+	require.False(t, names[AgentDispatchToolName],
 		"a non-interactive palette drops the dispatch tool")
-	require.False(t, names[MessageAgentToolName],
+	require.False(t, names[AgentSendToolName],
 		"a non-interactive palette drops the message tool")
-	require.False(t, names[CancelDispatchToolName],
+	require.False(t, names[AgentStopToolName],
 		"a non-interactive palette drops the cancel tool")
 
 	require.NoError(t, c.SetInteractive(ctx, true))
@@ -54,7 +54,7 @@ func TestSetInteractiveRebuildsPalette(t *testing.T) {
 	names = coderToolNames(t, c)
 	require.True(t, names[tools.QuestionToolName],
 		"flipping back restores the question tool")
-	require.True(t, names[DispatchAgentToolName],
+	require.True(t, names[AgentDispatchToolName],
 		"flipping back restores the dispatch tool")
 
 	require.NoError(t, c.SetInteractive(ctx, true),

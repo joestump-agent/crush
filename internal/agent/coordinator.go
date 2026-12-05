@@ -173,7 +173,7 @@ type Coordinator interface {
 	ListCronTasks(sessionID string) []scheduler.Task
 	// DeliverAgentMessage delivers a message to the dispatched agent
 	// running on the message's session as its next input (#312), the
-	// transport-agnostic injection seam shared by the message_agent tool
+	// transport-agnostic injection seam shared by the agent_send tool
 	// and #71's A2A follow-up messages. Addressing a finished session
 	// returns a refusal; so does a message whose FromSessionID does not
 	// own the dispatch (#399).
@@ -379,7 +379,6 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 			dispatchSinks:         opts.DispatchSinks,
 			dispatchHost:          opts.DispatchHost,
 			dispatchRecords:       opts.DispatchRecords,
-			pendingResults:        make(map[string][]dispatch.DispatchResult),
 			liveDispatches:        make(map[string]*liveDispatch),
 			dispatchSlots:         opts.Config.Config().Options.GetDispatchMaxConcurrent(),
 			dispatchQuestions:     make(chan struct{}, 1),
@@ -653,10 +652,6 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, report *mess
 		// the HTTP boundary as a context value, so it is lifted onto the
 		// call here.
 		contentWidth := tools.GetContentWidthFromContext(ctx)
-		// A dispatch-result delivery turn (#388) is marked from its
-		// context, and the queue's verdict on it reaches the hook the
-		// delivery registered (#355).
-		systemDelivery := SystemDeliveryFromContext(ctx)
 		onConsumed := deliveryConsumedFromContext(ctx)
 		return agent.Run(ctx, SessionAgentCall{
 			SessionID:         sessionID,
@@ -678,7 +673,6 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, report *mess
 			PresencePenalty:   presPenalty,
 			OnComplete:        onComplete,
 			OnConsumed:        onConsumed,
-			systemDelivery:    systemDelivery,
 			Accepted:          accept,
 			OnAuthRefresh:     c.makeAuthRefreshCallback(providerCfg),
 		})
@@ -1258,13 +1252,6 @@ func (c *coordinator) effectiveToolNames(agentCfg config.Agent, isSubAgent bool)
 		taskCfg, ok := c.cfg.Config().Agents[config.AgentTask]
 		return ok && taskCfg.Disabled
 	}
-	upstreamSubagents := func() bool {
-		if c.cfg == nil {
-			return false
-		}
-		opts := c.cfg.Config().Options
-		return opts != nil && opts.UpstreamSubagents
-	}
 	hasDispatchAgent := func() bool { return c.cfg != nil && hasEnabledDispatchAgent(c.cfg.Config()) }
 	return slices.DeleteFunc(slices.Clone(agentCfg.AllowedTools), func(name string) bool {
 		switch name {
@@ -1276,19 +1263,15 @@ func (c *coordinator) effectiveToolNames(agentCfg config.Agent, isSubAgent bool)
 			return isSubAgent || !interactive
 		case AgentToolName:
 			// A disabled task agent takes the agent tool off the main
-			// agents' palettes: there is no sub-agent to run. An
-			// interactive session trades the blocking agent for the
-			// detached pair, but only while that pair is on: with
-			// upstream's detached tools off, agent stays so a session
-			// still has one way to delegate.
-			return taskDisabled() || isSubAgent || (interactive && upstreamSubagents())
+			// agents' palettes: there is no sub-agent to run.
+			return taskDisabled() || isSubAgent || interactive
 		case AgentDispatchToolName, AgentSendToolName, AgentStatusToolName, AgentStopToolName:
-			return isSubAgent || !interactive || !upstreamSubagents()
-		case DispatchAgentToolName, MessageAgentToolName, CancelDispatchToolName, ApplyDispatchToolName, DismissDispatchToolName:
-			// Worktree dispatch is a main-agent, interactive tool: a
-			// dispatch from inside a dispatch would recurse across the
-			// isolation boundary, and a non-interactive run exits with
-			// the parent's turn, leaving nothing to deliver into.
+			return isSubAgent || !interactive
+		case ApplyDispatchToolName, DismissDispatchToolName:
+			// The review step for isolated dispatches: nothing to act on
+			// until a dispatch agent is configured, a sub-agent never
+			// reviews a sibling's work, and a non-interactive run exits
+			// with the parent's turn.
 			return isSubAgent || !interactive || !hasDispatchAgent()
 		}
 		return false
@@ -1330,20 +1313,10 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 		allTools = append(allTools, c.agentStopTool())
 	}
 
-	// The fork's worktree dispatch family (#64): dispatch_agent starts
-	// an isolated agent, message_agent steers it (#312), cancel_dispatch
-	// stops it (#373), and apply_dispatch and dismiss_dispatch act on
-	// its finished work (#368). effectiveToolNames decides whether the
-	// palette carries them at all.
-	if slices.Contains(allowed, DispatchAgentToolName) {
-		allTools = append(allTools, c.dispatchTool())
-	}
-	if slices.Contains(allowed, MessageAgentToolName) {
-		allTools = append(allTools, c.messageAgentTool())
-	}
-	if slices.Contains(allowed, CancelDispatchToolName) {
-		allTools = append(allTools, c.cancelDispatchTool())
-	}
+	// The review step for isolated agent_dispatch runs (#368):
+	// apply_dispatch keeps the subagent's work, dismiss_dispatch
+	// discards it. effectiveToolNames decides whether the palette
+	// carries them at all.
 	if slices.Contains(allowed, ApplyDispatchToolName) {
 		allTools = append(allTools, c.applyDispatchTool())
 	}

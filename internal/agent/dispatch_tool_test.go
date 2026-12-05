@@ -126,6 +126,9 @@ func newDispatchToolEnv(t *testing.T, agent *dispatchTestAgent) (*coordinator, f
 
 	c := newDispatchCoordinator(t, env)
 	reapDispatchRuns(t, c)
+	// Fixtures dispatch from "dispatch-parent-session", and a finished
+	// dispatch reports into that session, so it has to exist.
+	ensureToolSession(t, c)
 	c.dispatchAgentBuilder = func(context.Context, dispatchAgentOptions) (*dispatchAgent, error) {
 		return &dispatchAgent{
 			agent:       agent,
@@ -257,8 +260,8 @@ func TestBuildToolsHonorsDisabledToolsForApplyAndDismiss(t *testing.T) {
 	}
 	require.False(t, names[ApplyDispatchToolName], "apply_dispatch must be disabled")
 	require.False(t, names[DismissDispatchToolName], "dismiss_dispatch must be disabled")
-	require.True(t, names[DispatchAgentToolName], "the rest of the palette is intact")
-	require.True(t, names[CancelDispatchToolName], "the rest of the palette is intact")
+	require.True(t, names[AgentDispatchToolName], "the rest of the palette is intact")
+	require.True(t, names[AgentStopToolName], "the rest of the palette is intact")
 }
 
 // mustWorktreesDir returns the worktrees directory the coordinator
@@ -953,6 +956,7 @@ func (f *fakeMainAgent) Run(_ context.Context, call SessionAgentCall) (*fantasy.
 	if f.failures.Add(-1) >= 0 {
 		return nil, errors.New("delivery boom")
 	}
+
 	return &fantasy.AgentResult{
 		Response: fantasy.Response{Content: fantasy.ResponseContent{fantasy.TextContent{Text: "reviewed"}}},
 	}, nil
@@ -1097,224 +1101,94 @@ func newDeliveryEnv(t *testing.T) (*coordinator, *fakeMainAgent, string) {
 	return c, main, parent.ID
 }
 
-// The terminal payload is delivered to the parent session as a hidden
-// follow-up turn on the main agent (#66): the main agent receives the
-// DispatchResult JSON as its prompt, marked hidden so it does not render
-// as a user message. The delivery's RunID is stripped, so the terminal
-// RunComplete it may carry is never mistaken for the dispatch tool
-// call's own (#388).
+// A finished dispatch's result reaches the parent as a subagent report
+// (#388): the main agent's turn carries the report part under the
+// dispatch's handle, and its prompt is the report text, so the model
+// reads the review decision the terminal message asks for. The run
+// carries no RunID of its own.
 func TestDeliverDispatchResultToParentSession(t *testing.T) {
 	c, main, parentID := newDeliveryEnv(t)
 
-	terminal := dispatch.DispatchResult{
+	c.deliverDispatchResult(t.Context(), parentID, dispatch.DispatchResult{
 		DispatchID:  "d-deliver",
+		Handle:      "tester",
 		Branch:      "crush-dispatch-d-deliver",
 		SessionID:   "s-deliver",
 		Status:      dispatch.StatusCompleted,
 		KeyFindings: "fixed the bug",
 		DiffSummary: "a.go | +2 -1",
-	}
-	c.deliverDispatchResult(t.Context(), parentID, terminal)
+	})
+	require.Equal(t, 1, main.runCount())
 
-	require.Eventually(t, func() bool {
-		return main.runCount() == 1
-	}, 10*time.Second, 50*time.Millisecond)
 	run := main.lastRun()
 	require.Equal(t, parentID, run.SessionID)
-	require.True(t, run.HiddenUserMessage)
 	require.Empty(t, run.RunID)
+	require.NotNil(t, run.Report)
+	require.Equal(t, "tester", run.Report.Label)
+	require.False(t, run.Report.Failed)
+	require.Contains(t, run.Prompt, "<subagent-report label=\"tester\">")
 	require.Contains(t, run.Prompt, `"dispatch_id": "d-deliver"`)
 	require.Contains(t, run.Prompt, `"key_findings": "fixed the bug"`)
 	require.Contains(t, run.Prompt, "Review the diff and decide whether to keep it or discard it")
 }
 
-// Delivery is dropped, not panicked on, when the parent session is gone
-// (deleted, or a `crush run` process that already exited). The main
-// agent is real so the flush reaches the session lookup that drops.
+// A failed or killed dispatch reports as failed, so the model reads the
+// outcome as a problem to act on rather than a result to review.
+func TestDeliverDispatchResultMarksFailures(t *testing.T) {
+	for _, status := range []dispatch.Status{dispatch.StatusFailed, dispatch.StatusKilled} {
+		c, main, parentID := newDeliveryEnv(t)
+		c.deliverDispatchResult(t.Context(), parentID, dispatch.DispatchResult{
+			DispatchID: "d-" + string(status),
+			Handle:     "tester",
+			Status:     status,
+		})
+		require.Equal(t, 1, main.runCount())
+		require.True(t, main.lastRun().Report.Failed, "%s must report as failed", status)
+	}
+}
+
+// A parent session that no longer exists gets no turn: the report cannot
+// be written anywhere, and the delivery returns without panicking. The
+// durable record stays undelivered, so the next start's reconcile drops
+// it with a log line.
 func TestDeliverDispatchResultDroppedForMissingParent(t *testing.T) {
-	agent := &dispatchTestAgent{model: dispatchTestModel()}
-	c, _ := newDispatchToolEnv(t, agent)
-	c.mainAgent = agent
+	c, main, _ := newDeliveryEnv(t)
 	c.deliverDispatchResult(t.Context(), "no-such-parent-session", dispatch.DispatchResult{
 		DispatchID: "d-gone",
 		Status:     dispatch.StatusCompleted,
 	})
-	// The result stays pended only while the parent might come back; a
-	// missing parent must not retry forever.
-	c.liveDispatchMu.Lock()
-	pended := c.pendingResults["no-such-parent-session"]
-	c.liveDispatchMu.Unlock()
-	require.Empty(t, pended)
+	require.Equal(t, 0, main.runCount())
+	msgs, err := c.messages.List(t.Context(), "no-such-parent-session")
+	require.NoError(t, err)
+	require.Empty(t, msgs, "nothing is written for a parent that no longer exists")
 }
 
-// A result that lands while the parent is busy waits in the pending set,
-// outside the queue the user's Esc tears through (#388): a ClearQueue on
-// the busy parent leaves it intact, and the next idle delivers it.
-func TestDeliverDispatchResultSurvivesClearQueue(t *testing.T) {
-	c, main, parentID := newDeliveryEnv(t)
-	main.busy.Store(true)
-
-	c.deliverDispatchResult(t.Context(), parentID, dispatch.DispatchResult{
-		DispatchID:  "d-clear",
-		Branch:      "crush-dispatch-d-clear",
-		SessionID:   "s-clear",
-		Status:      dispatch.StatusCompleted,
-		KeyFindings: "survived the clear",
-	})
-	require.Equal(t, int64(0), main.clears.Load(), "pending must not itself clear anything")
-	c.ClearQueue(parentID)
-	require.Equal(t, int64(1), main.clears.Load())
-
-	main.busy.Store(false)
-	go c.flushPendingResults(parentID)
-
-	require.Eventually(t, func() bool {
-		return main.runCount() == 1
-	}, 10*time.Second, 50*time.Millisecond)
-	run := main.lastRun()
-	require.Equal(t, parentID, run.SessionID)
-	require.True(t, run.HiddenUserMessage)
-	require.Empty(t, run.RunID)
-	require.Contains(t, run.Prompt, `"dispatch_id": "d-clear"`)
-	require.Contains(t, run.Prompt, "Review the diff and decide whether to keep it or discard it")
-
-	time.Sleep(300 * time.Millisecond)
-	require.Equal(t, 1, main.runCount(), "exactly one delivery turn must run")
-}
-
-// A pending cancel (Cancel on the busy parent) covers queued prompts, not
-// the pending set (#388): the delivery survives and runs on the next idle.
-func TestDeliverDispatchResultSurvivesCancel(t *testing.T) {
-	c, main, parentID := newDeliveryEnv(t)
-	main.busy.Store(true)
-
-	c.deliverDispatchResult(t.Context(), parentID, dispatch.DispatchResult{
-		DispatchID:  "d-cancel",
-		Branch:      "crush-dispatch-d-cancel",
-		SessionID:   "s-cancel",
-		Status:      dispatch.StatusCompleted,
-		KeyFindings: "survived the cancel",
-	})
-	require.Equal(t, int64(0), main.cancels.Load(), "pending must not itself cancel anything")
-	c.Cancel(parentID)
-	require.Equal(t, int64(1), main.cancels.Load())
-
-	main.busy.Store(false)
-	go c.flushPendingResults(parentID)
-
-	require.Eventually(t, func() bool {
-		return main.runCount() == 1
-	}, 10*time.Second, 50*time.Millisecond)
-	run := main.lastRun()
-	require.True(t, run.HiddenUserMessage)
-	require.Empty(t, run.RunID)
-	require.Contains(t, run.Prompt, `"dispatch_id": "d-cancel"`)
-
-	time.Sleep(300 * time.Millisecond)
-	require.Equal(t, 1, main.runCount(), "exactly one delivery turn must run")
-}
-
-// A delivery turn that errors goes back into the pending set and retries
-// (#388): exactly one extra attempt, and the successful one carries the
-// payload.
-func TestDeliverDispatchResultRetriesOnError(t *testing.T) {
+// A report that cannot wake the parent is recorded in the transcript
+// instead, so it is never lost: the model reads it on its next turn.
+func TestDeliverDispatchResultRecordedWhenWakeFails(t *testing.T) {
 	c, main, parentID := newDeliveryEnv(t)
 	main.failures.Store(1)
 
 	c.deliverDispatchResult(t.Context(), parentID, dispatch.DispatchResult{
-		DispatchID:  "d-retry",
-		Branch:      "crush-dispatch-d-retry",
-		SessionID:   "s-retry",
+		DispatchID:  "d-fail",
+		Handle:      "tester",
 		Status:      dispatch.StatusCompleted,
-		KeyFindings: "second time lucky",
+		KeyFindings: "still here",
 	})
-
-	require.Eventually(t, func() bool {
-		return main.runCount() == 2
-	}, 10*time.Second, 50*time.Millisecond)
-	for _, call := range main.runsSnapshot() {
-		require.Empty(t, call.RunID, "every delivery attempt strips the tool call's RunID")
-	}
-	require.Contains(t, main.lastRun().Prompt, `"dispatch_id": "d-retry"`)
-
-	time.Sleep(300 * time.Millisecond)
-	require.Equal(t, 2, main.runCount(), "the failed attempt must retry exactly once")
-}
-
-// Results that stack up while the parent is busy deliver in one turn,
-// each payload's terminal message in order (#388).
-func TestDeliverDispatchResultBatchesWhileBusy(t *testing.T) {
-	c, main, parentID := newDeliveryEnv(t)
-	main.busy.Store(true)
-
-	c.deliverDispatchResult(t.Context(), parentID, dispatch.DispatchResult{
-		DispatchID: "d-batch-1",
-		Branch:     "crush-dispatch-d-batch-1",
-		SessionID:  "s-batch-1",
-		Status:     dispatch.StatusCompleted,
-	})
-	c.deliverDispatchResult(t.Context(), parentID, dispatch.DispatchResult{
-		DispatchID: "d-batch-2",
-		Branch:     "crush-dispatch-d-batch-2",
-		SessionID:  "s-batch-2",
-		Status:     dispatch.StatusCompleted,
-	})
-	require.Equal(t, 0, main.runCount())
-
-	main.busy.Store(false)
-	go c.flushPendingResults(parentID)
-
-	require.Eventually(t, func() bool {
-		return main.runCount() == 1
-	}, 10*time.Second, 50*time.Millisecond)
-	run := main.lastRun()
-	require.Empty(t, run.RunID)
-	require.Contains(t, run.Prompt, `"dispatch_id": "d-batch-1"`)
-	require.Contains(t, run.Prompt, `"dispatch_id": "d-batch-2"`)
-
-	time.Sleep(300 * time.Millisecond)
-	require.Equal(t, 1, main.runCount(), "both results must share one delivery turn")
-}
-
-// The queue surfaces never see a queued dispatch delivery (#388): the
-// prompt pill counts only user prompts, Esc's clear and cancel leave the
-// delivery queued, and the step drain neither folds it into the active
-// turn nor drops it under a pending cancel.
-func TestQueueKeepsSystemDeliveriesAcrossClearAndCancel(t *testing.T) {
-	env := testEnv(t)
-	sa := newInjectionSessionAgent(t, env, &twoStepEchoModel{}, nil)
-
-	sess, err := env.sessions.Create(t.Context(), "session")
+	require.Equal(t, 1, main.runCount())
+	msgs, err := c.messages.List(t.Context(), parentID)
 	require.NoError(t, err)
-	sa.messageQueue.Set(sess.ID, []SessionAgentCall{
-		{SessionID: sess.ID, Prompt: "user prompt"},
-		{SessionID: sess.ID, Prompt: "dispatch payload", systemDelivery: true},
-	})
-
-	require.Equal(t, 1, sa.QueuedPrompts(sess.ID), "the pill counts prompts, not deliveries")
-	require.Equal(t, []string{"user prompt"}, sa.QueuedPromptsList(sess.ID))
-
-	sa.ClearQueue(sess.ID)
-	kept, _ := sa.messageQueue.Get(sess.ID)
-	require.Len(t, kept, 1, "ClearQueue must keep the delivery")
-	require.True(t, kept[0].systemDelivery)
-
-	sa.Cancel(sess.ID)
-	kept, _ = sa.messageQueue.Get(sess.ID)
-	require.Len(t, kept, 1, "Cancel must keep the delivery")
-
-	sa.cancelMark.Set(sess.ID, 100)
-	fold, canceled := sa.drainQueueForStep(sess.ID)
-	require.Empty(t, fold, "the delivery must never fold into the active turn")
-	require.Empty(t, canceled)
-	kept, _ = sa.messageQueue.Get(sess.ID)
-	require.Len(t, kept, 1, "the delivery must survive a pending cancel in the drain")
-	require.True(t, kept[0].systemDelivery)
+	var found bool
+	for _, m := range msgs {
+		for _, report := range m.SubAgentReports() {
+			if report.Label == "tester" && strings.Contains(report.Output, "still here") {
+				found = true
+			}
+		}
+	}
+	require.True(t, found, "the report must be recorded when the parent cannot be woken")
 }
 
-// agentSink is a dispatch.TodoSink that records snapshots as history,
-// for asserting the collector's delivery: assertions scan the history
-// rather than consuming a queue, so one stage's wait cannot steal a
 // snapshot a later stage is waiting for when the registry and session
 // streams interleave differently under load.
 type agentSink struct {
@@ -1696,8 +1570,10 @@ func TestDispatchEnforcementFromConfig(t *testing.T) {
 // injected by the wrapper's Info at call time.
 func TestDispatchToolInfoStampsAgentEnum(t *testing.T) {
 	c, _ := newDispatchToolEnv(t, &dispatchTestAgent{model: dispatchTestModel()})
+	tool, err := c.agentDispatchTool(t.Context(), config.AgentCoder)
+	require.NoError(t, err)
 
-	param, ok := c.dispatchTool().Info().Parameters[dispatchAgentParam].(map[string]any)
+	param, ok := tool.Info().Parameters[dispatchAgentParam].(map[string]any)
 	require.True(t, ok, "agent parameter missing from the schema")
 	require.Equal(t, []string{config.AgentWorker}, param["enum"])
 
@@ -1711,7 +1587,7 @@ func TestDispatchToolInfoStampsAgentEnum(t *testing.T) {
 	c.cfg.Config().AgentDefinitions = defs
 	c.cfg.Config().SetupAgents()
 
-	param, ok = c.dispatchTool().Info().Parameters[dispatchAgentParam].(map[string]any)
+	param, ok = tool.Info().Parameters[dispatchAgentParam].(map[string]any)
 	require.True(t, ok, "agent parameter missing from the schema")
 	require.Equal(t, []string{"reviewer", config.AgentWorker}, param["enum"])
 	for _, absent := range []string{config.AgentCoder, config.AgentPlan, config.AgentTask, "ghost"} {

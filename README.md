@@ -23,7 +23,7 @@
 - **Channel-Ready:** MCP servers can push real-time events into your session via
   [Claude Channels](https://code.claude.com/docs/en/channels-reference) — CI
   failures, webhooks, and more, acting on them without you typing a thing
-- **Multi-Agent:** dispatch background agents into their own git worktrees, steer them with `@handles`, and review their work when they report back
+- **Multi-Agent:** `agent_dispatch` runs background subagents in the shared checkout or, with `workspace: "isolated"`, in their own git worktree; steer them with `agent_send` and review their work when they report back
 - **Works Everywhere:** first-class support in every terminal on macOS, Linux,
   Windows (PowerShell and WSL), Android, FreeBSD, OpenBSD, and NetBSD
 - **Industrial Grade:** built on the Charm ecosystem, powering 25k+
