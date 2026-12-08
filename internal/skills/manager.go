@@ -33,6 +33,11 @@ type Manager struct {
 	resolvedPaths []string
 	workingDir    string
 
+	// disabledSkills are the configured disabled-skill names. Stored so the
+	// live MCP merge in ActiveSkills can apply the same filter to MCP-served
+	// skills; discovery already filters the local sets with it.
+	disabledSkills []string
+
 	broker       *pubsub.Broker[Event]
 	globalMirror bool
 }
@@ -67,6 +72,14 @@ func WithWorkingDir(dir string) ManagerOption {
 	}
 }
 
+// WithDisabledSkills stores the configured disabled-skill names so the live
+// MCP merge in ActiveSkills can apply the same filter to MCP-served skills.
+func WithDisabledSkills(disabled []string) ManagerOption {
+	return func(m *Manager) {
+		m.disabledSkills = disabled
+	}
+}
+
 // NewManager constructs a workspace-scoped Manager with the given
 // pre-computed discovery results. The slices are stored as-is; callers
 // should not mutate them afterwards.
@@ -98,14 +111,25 @@ func (m *Manager) AllSkills() []*Skill {
 }
 
 // ActiveSkills returns the post-filter list of active skills (after
-// removing disabled entries); a nil manager has none.
+// removing disabled entries) merged with any MCP-served skills registered
+// since the last discovery. MCP initialization is asynchronous, so a server
+// can connect after this Manager was built; merging at read time keeps the
+// catalog, the tracker, and user-invocable reads live without a reload.
+// MergeMCPSkills skips a name collision with a local skill loudly, and the
+// disabled filter applies to MCP skills like any other.
 func (m *Manager) ActiveSkills() []*Skill {
 	if m == nil {
 		return nil
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.activeSkills
+	active := m.activeSkills
+	disabled := m.disabledSkills
+	m.mu.RUnlock()
+	merged := MergeMCPSkills(active)
+	if len(disabled) > 0 {
+		merged = Filter(merged, disabled)
+	}
+	return merged
 }
 
 // ResolvedPaths returns the physical skills roots stored at construction
@@ -181,6 +205,7 @@ func (m *Manager) Reload(cfg DiscoveryConfig) {
 	m.allSkills = allSkills
 	m.activeSkills = activeSkills
 	m.resolvedPaths = cfg.ResolvePaths()
+	m.disabledSkills = cfg.DisabledSkills
 	m.mu.Unlock()
 	m.PublishStates(states)
 }
@@ -191,7 +216,11 @@ func (m *Manager) Reload(cfg DiscoveryConfig) {
 func NewManagerFromConfig(cfg DiscoveryConfig, projectDir string, opts ...ManagerOption) *Manager {
 	cfg.SkillsPaths = TrustedRoots(cfg.ResolvePaths(), projectDir)
 	allSkills, activeSkills, states := DiscoverFromConfig(cfg)
-	opts = append([]ManagerOption{WithResolvedPaths(cfg.SkillsPaths), WithWorkingDir(cfg.WorkingDir)}, opts...)
+	opts = append([]ManagerOption{
+		WithResolvedPaths(cfg.SkillsPaths),
+		WithWorkingDir(cfg.WorkingDir),
+		WithDisabledSkills(cfg.DisabledSkills),
+	}, opts...)
 	return NewManager(allSkills, activeSkills, states, opts...)
 }
 

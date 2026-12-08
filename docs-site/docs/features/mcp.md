@@ -158,6 +158,20 @@ resource tools above are upstream.
 These four tools are only registered when you have at least one MCP server
 configured.
 
+## Skills
+
+Servers can also publish [Agent Skills](https://agentskills.io) over the
+[Skills extension](https://modelcontextprotocol.io/extensions/skills/overview).
+Crush detects the extension at connect time, lists the server's skills, and
+merges them into the skill set — verified against the server's manifest,
+lazily loaded, and subject to the same collision and disable rules as local
+skills. See
+[Skills from MCP servers](/features/skills#skills-from-mcp-servers).
+
+:::info[Fork feature]
+Skills from MCP servers are an addition in the `joestump-agent/crush` fork.
+:::
+
 ## Server instructions
 
 A server's `instructions` string from its `initialize` result is injected into

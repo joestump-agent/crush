@@ -341,6 +341,12 @@ func (p *Prompt) promptData(ctx context.Context, provider, model string, store *
 	// Deduplicate: user skills override builtins with the same name.
 	allSkills = skills.Deduplicate(allSkills)
 
+	// MCP-served skills join here. An MCP entry whose name collides with a
+	// local skill is skipped with a warning (MergeMCPSkills), so a server
+	// can never silently shadow — or be silently substituted for by — local
+	// guidance.
+	allSkills = skills.MergeMCPSkills(allSkills)
+
 	// Filter out disabled skills.
 	allSkills = skills.Filter(allSkills, cfg.Options.DisabledSkills)
 

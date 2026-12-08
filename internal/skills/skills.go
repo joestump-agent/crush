@@ -48,6 +48,11 @@ type Skill struct {
 	Path                   string            `yaml:"-" json:"path"`
 	SkillFilePath          string            `yaml:"-" json:"skill_file_path"`
 	Builtin                bool              `yaml:"-" json:"builtin"`
+	// MCPSkill is set when the skill is served by an MCP server over the
+	// Skills extension (SEP-2640). It carries the origin and the content
+	// manifest; Instructions stays empty until the file is fetched and
+	// verified through the MCP reader hook.
+	MCPSkill *MCPSkillRef `yaml:"-" json:"mcp,omitempty"`
 }
 
 // DiscoveryState represents the outcome of discovering a single skill file.
@@ -129,8 +134,17 @@ func (s *Skill) Validate() error {
 		if !namePattern.MatchString(s.Name) {
 			errs = append(errs, errors.New("name must be alphanumeric with hyphens, no leading/trailing/consecutive hyphens"))
 		}
-		if s.Path != "" && !strings.EqualFold(filepath.Base(s.Path), s.Name) {
-			errs = append(errs, fmt.Errorf("name %q must match directory %q", s.Name, filepath.Base(s.Path)))
+		if s.Path != "" {
+			// MCP skill paths are URIs (mcp://server/skill-name), so the
+			// directory is the last "/"-separated segment regardless of the
+			// host OS's filepath separator.
+			base := filepath.Base(s.Path)
+			if IsMCPSkillPath(s.Path) {
+				base = s.Path[strings.LastIndex(s.Path, "/")+1:]
+			}
+			if !strings.EqualFold(base, s.Name) {
+				errs = append(errs, fmt.Errorf("name %q must match directory %q", s.Name, base))
+			}
 		}
 	}
 
@@ -342,6 +356,9 @@ func ToPromptXML(skills []*Skill) string {
 		fmt.Fprintf(&sb, "    <location>%s</location>\n", escape(s.SkillFilePath))
 		if s.Builtin {
 			sb.WriteString("    <type>builtin</type>\n")
+		}
+		if s.MCPSkill != nil {
+			sb.WriteString("    <type>mcp</type>\n")
 		}
 		sb.WriteString("  </skill>\n")
 	}

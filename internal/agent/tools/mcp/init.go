@@ -23,6 +23,7 @@ import (
 	mcpoauth "github.com/charmbracelet/crush/internal/oauth/mcp"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
+	crushskills "github.com/charmbracelet/crush/internal/skills"
 	"github.com/charmbracelet/crush/internal/version"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -869,7 +870,9 @@ func teardown(name string) {
 		closeSession(name, session)
 	}
 
-	// Clear tools, prompts, resources, templates, and auth state for this MCP.
+	// Clear tools, prompts, resources, templates, auth state, and skills
+	// for this MCP.
+	crushskills.UnregisterMCPSkills(name)
 	clearMCPData(name)
 }
 
@@ -1281,6 +1284,14 @@ func createSession(ctx context.Context, cfg *config.ConfigStore, name string, m 
 		opts,
 	)
 
+	// Register the Skills extension methods (SEP-2640) so skills/list and
+	// skills/get can be sent on this client's sessions. Registration only
+	// fails on a standard-method-name collision, which cannot happen for
+	// these two; a failure costs skills, never the server.
+	if err := registerSkillsMethods(client); err != nil {
+		slog.Warn("Could not register skills methods", "name", name, "error", err)
+	}
+
 	session, err := client.Connect(mcpCtx, transport, nil)
 	if err != nil {
 		err = maybeStdioErr(err, transport)
@@ -1310,6 +1321,21 @@ func createSession(ctx context.Context, cfg *config.ConfigStore, name string, m 
 		slog.Info("MCP channel enabled", "name", name, "buffered", len(buffered))
 	} else {
 		channelGate.resolve(false)
+	}
+
+	// Skills over MCP (SEP-2640): list the server's skills and register
+	// them so discovery, the prompt, and the view tool can see them. A
+	// failed listing degrades to "no skills from this server" — the
+	// server's tools keep working, and the next connect retries.
+	if hasSkillsExtension(session.InitializeResult()) {
+		serverSkills, err := listServerSkills(mcpCtx, session, name)
+		if err != nil {
+			slog.Warn("MCP skills listing failed; server connected without skills",
+				"name", name, "error", err)
+		} else {
+			crushskills.RegisterMCPSkills(name, serverSkills)
+			slog.Info("MCP skills registered", "name", name, "count", len(serverSkills))
+		}
 	}
 
 	return &ClientSession{
