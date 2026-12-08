@@ -255,7 +255,7 @@ func (b *Backend) ReadSkill(ctx context.Context, workspaceID, skillID string) ([
 
 	mgr := ws.Skills
 	content, result, err := skills.ReadContent(
-		mgr.ActiveSkills(), mgr.ResolvedPaths(), mgr.WorkingDir(), skillID,
+		ctx, mgr.ActiveSkills(), mgr.ResolvedPaths(), mgr.WorkingDir(), skillID,
 	)
 	if err != nil {
 		return nil, proto.SkillReadResult{}, err

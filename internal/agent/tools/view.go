@@ -111,6 +111,12 @@ func NewViewTool(
 				return resp, err
 			}
 
+			// Handle MCP-served skill files (mcp:// prefix).
+			if skills.IsMCPSkillPath(params.FilePath) {
+				resp, err := readMCPSkillFile(ctx, params, skillTracker)
+				return resp, err
+			}
+
 			// Handle relative paths
 			filePath := filepathext.SmartJoin(workingDir, params.FilePath)
 
@@ -418,6 +424,61 @@ func readBuiltinFile(params ViewParams, skillTracker *skills.Tracker) (fantasy.T
 	data, err := fs.ReadFile(builtinFS, embeddedPath)
 	if err != nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Builtin file not found: %s", params.FilePath)), nil
+	}
+
+	content := string(data)
+	if !utf8.ValidString(content) {
+		return fantasy.NewTextErrorResponse("File content is not valid UTF-8"), nil
+	}
+
+	limit := params.Limit
+	if limit <= 0 {
+		limit = 1000000 // Effectively no limit for skill files.
+	}
+
+	lines := strings.Split(content, "\n")
+	offset := min(params.Offset, len(lines))
+	lines = lines[offset:]
+
+	hasMore := len(lines) > limit
+	if hasMore {
+		lines = lines[:limit]
+	}
+
+	output := "<file>\n"
+	output += addLineNumbers(strings.Join(lines, "\n"), offset+1)
+	if hasMore {
+		output += fmt.Sprintf("\n\n(File has more lines. Use 'offset' parameter to read beyond line %d)",
+			offset+len(lines))
+	}
+	output += "\n</file>\n"
+
+	meta := ViewResponseMetadata{
+		FilePath: params.FilePath,
+		Content:  strings.Join(lines, "\n"),
+	}
+	if skill, err := skills.ParseContent(data); err == nil {
+		meta.ResourceType = ViewResourceSkill
+		meta.ResourceName = skill.Name
+		meta.ResourceDescription = skill.Description
+		skillTracker.MarkLoaded(skill.Name)
+	}
+
+	return fantasy.WithResponseMetadata(
+		fantasy.NewTextResponse(output),
+		meta,
+	), nil
+}
+
+// readMCPSkillFile reads one file of an MCP-served skill. The skills
+// package routes the read through the MCP reader hook, which fetches the
+// file over resources/read and verifies it — size, digest, and for SKILL.md
+// the frontmatter — against the manifest the server published with the
+// entry before returning the bytes.
+func readMCPSkillFile(ctx context.Context, params ViewParams, skillTracker *skills.Tracker) (fantasy.ToolResponse, error) {
+	data, err := skills.ReadMCPSkillContent(ctx, params.FilePath)
+	if err != nil {
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("MCP skill file not available: %s", err)), nil
 	}
 
 	content := string(data)
