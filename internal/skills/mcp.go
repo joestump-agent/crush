@@ -140,13 +140,11 @@ func MCPSkills() []*Skill {
 // explicit warning instead of winning or losing quietly.
 func MergeMCPSkills(local []*Skill) []*Skill {
 	merged := local
-	seen := make(map[string]bool, len(local)+len(mcpSkills))
+	registered := MCPSkills()
+	seen := make(map[string]bool, len(local)+len(registered))
 	for _, s := range local {
 		seen[s.Name] = true
 	}
-	mcpMu.RLock()
-	registered := append([]*Skill(nil), mcpSkills...)
-	mcpMu.RUnlock()
 	for _, s := range registered {
 		if seen[s.Name] {
 			slog.Warn("MCP skill skipped: name collides with a local skill",

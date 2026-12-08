@@ -277,8 +277,9 @@ func skillResourceBytes(result *mcp.ReadResourceResult) ([]byte, error) {
 func verifySkillFile(ref *crushskills.MCPSkillRef, uri string, data []byte) error {
 	if ref.Dynamic {
 		// A dynamic skill publishes no digests, so there is nothing to
-		// verify against; the host applies its own size cap on what it
-		// actually retrieves.
+		// verify against. Nothing else bounds the content either: the
+		// bytes are whatever resources/read returned, so the warning is
+		// the only signal that this skill is served unverified.
 		slog.Warn("MCP skill resource is dynamic; serving without integrity verification",
 			"server", ref.Server, "uri", uri)
 		return nil
@@ -299,7 +300,9 @@ func verifySkillFile(ref *crushskills.MCPSkillRef, uri string, data []byte) erro
 	}
 	sum := sha256.Sum256(data)
 	digest := "sha256:" + hex.EncodeToString(sum[:])
-	if digest != manifest.Digest {
+	// Hex digests are case-insensitive; a server that publishes uppercase
+	// hex is still describing the same bytes.
+	if !strings.EqualFold(digest, manifest.Digest) {
 		return fmt.Errorf("digest mismatch for %s: manifest says %s, content hashes to %s",
 			uri, manifest.Digest, digest)
 	}
