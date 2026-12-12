@@ -243,7 +243,11 @@ var heartbit = lipgloss.NewStyle().Foreground(tone.Dolly).SetString(`
 // style decides how much of that is shown; see config.ExitBanner.
 func printSessionResume(model *ui.UI, theme *styles.Styles, banner config.ExitBanner) {
 	tw, _, _ := term.GetSize(os.Stdout.Fd())
-	body := exitbanner.Render(theme, banner, model.CurrentSession(), tw)
+	appName := ""
+	if cfg := model.Common().Config(); cfg != nil && cfg.Options != nil && cfg.Options.TUI != nil {
+		appName = cfg.Options.TUI.DisplayName()
+	}
+	body := exitbanner.Render(theme, banner, model.CurrentSession(), tw, appName)
 	if body == "" {
 		return
 	}

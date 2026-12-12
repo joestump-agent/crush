@@ -358,7 +358,7 @@ func optionPrompt(options map[string]any, args []string, stderr io.Writer) error
 // that live under options.tui rather than as top-level options.
 func optionUI(options map[string]any, args []string, stderr io.Writer) error {
 	if len(args) != 4 {
-		return usage(stderr, "usage: option ui <compact|diff|transparent|mouse|nerd-fonts|scrollbar|working-dir-format|completions-max-depth|completions-max-items|exit-banner> <value>")
+		return usage(stderr, "usage: option ui <compact|diff|transparent|mouse|nerd-fonts|scrollbar|working-dir-format|completions-max-depth|completions-max-items|exit-banner|app-name> <value>")
 	}
 
 	key := args[2]
@@ -400,6 +400,12 @@ func optionUI(options map[string]any, args []string, stderr io.Writer) error {
 			jsonKey = "max_items"
 		}
 		childMap(ui, "completions")[jsonKey] = parsed
+	case "app-name":
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return usage(stderr, "option ui app-name requires a non-empty value")
+		}
+		ui["app_name"] = value
 	default:
 		jsonKey, ok := uiBoolKeys[key]
 		if !ok {

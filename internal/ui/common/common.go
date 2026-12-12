@@ -307,6 +307,30 @@ func (c *Common) IsHyper() bool {
 	return largeModelProviderID(c.Workspace) == "hyper"
 }
 
+// AppName returns the configured display name for the TUI logo and header,
+// defaulting to "Crush" when unset.
+func (c *Common) AppName() string {
+	if c == nil || c.Workspace == nil {
+		return "Crush"
+	}
+	if cfg := c.Config(); cfg != nil && cfg.Options != nil && cfg.Options.TUI != nil {
+		return cfg.Options.TUI.DisplayName()
+	}
+	return "Crush"
+}
+
+// AppNameUpper returns the uppercased display name for the ASCII art logo,
+// defaulting to "CRUSH".
+func (c *Common) AppNameUpper() string {
+	if c == nil || c.Workspace == nil {
+		return "CRUSH"
+	}
+	if cfg := c.Config(); cfg != nil && cfg.Options != nil && cfg.Options.TUI != nil {
+		return cfg.Options.TUI.DisplayNameUpper()
+	}
+	return "CRUSH"
+}
+
 // CenterRect returns a new [Rectangle] centered within the given area with the
 // specified width and height.
 func CenterRect(area uv.Rectangle, width, height int) uv.Rectangle {
