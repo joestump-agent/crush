@@ -172,3 +172,11 @@ func TestRenderUsesActiveTheme(t *testing.T) {
 		})
 	}
 }
+
+func TestRenderUsesCustomAppName(t *testing.T) {
+	t.Parallel()
+
+	got := Render(&testStyles, config.ExitBannerDefault, testSession(), 100, "Blush")
+	require.Contains(t, got, "Thanks for using Blush!")
+	require.NotContains(t, got, "Thanks for using Crush!")
+}

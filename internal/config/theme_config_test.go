@@ -34,3 +34,19 @@ func TestTUIOptions_IgnoresLegacyInlineThemeMap(t *testing.T) {
 	))
 	require.Equal(t, "my-theme", opts.ActiveTheme)
 }
+
+func TestTUIOptions_DisplayName(t *testing.T) {
+	t.Parallel()
+
+	var unset TUIOptions
+	require.Equal(t, "Crush", unset.DisplayName())
+	require.Equal(t, "CRUSH", unset.DisplayNameUpper())
+
+	var nilOpts *TUIOptions
+	require.Equal(t, "Crush", nilOpts.DisplayName())
+	require.Equal(t, "CRUSH", nilOpts.DisplayNameUpper())
+
+	opts := TUIOptions{AppName: "Blush"}
+	require.Equal(t, "Blush", opts.DisplayName())
+	require.Equal(t, "BLUSH", opts.DisplayNameUpper())
+}
