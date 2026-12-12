@@ -78,7 +78,7 @@ func TestRender(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := Render(&testStyles, tt.banner, tt.sess, 100)
+			got := Render(&testStyles, tt.banner, tt.sess, 100, "")
 			if tt.empty {
 				require.Empty(t, got)
 				return
@@ -97,7 +97,7 @@ func TestRender(t *testing.T) {
 func TestRenderCompactIsExactlyTwoLines(t *testing.T) {
 	t.Parallel()
 
-	got := Render(&testStyles, config.ExitBannerCompact, testSession(), 100)
+	got := Render(&testStyles, config.ExitBannerCompact, testSession(), 100, "")
 	require.Len(t, strings.Split(got, "\n"), 2)
 }
 
@@ -107,7 +107,7 @@ func TestRenderTruncatesLongTitles(t *testing.T) {
 	sess := testSession()
 	sess.Title = strings.Repeat("long ", 60)
 
-	got := Render(&testStyles, config.ExitBannerCompact, sess, 40)
+	got := Render(&testStyles, config.ExitBannerCompact, sess, 40, "")
 	for _, line := range strings.Split(got, "\n") {
 		require.LessOrEqual(t, ansi.StringWidth(line), 40, "line wider than the terminal: %q", line)
 	}
@@ -120,7 +120,7 @@ func TestRenderFlattensNewlinesInTitles(t *testing.T) {
 	sess := testSession()
 	sess.Title = "first\nsecond"
 
-	got := Render(&testStyles, config.ExitBannerCompact, sess, 100)
+	got := Render(&testStyles, config.ExitBannerCompact, sess, 100, "")
 	require.Len(t, strings.Split(got, "\n"), 2)
 	require.Contains(t, got, "first second")
 }
@@ -130,7 +130,7 @@ func TestRenderFitsTheGivenWidth(t *testing.T) {
 
 	for _, width := range []int{40, 80, 200} {
 		for _, banner := range []config.ExitBanner{config.ExitBannerCompact, config.ExitBannerDefault} {
-			got := Render(&testStyles, banner, testSession(), width)
+			got := Render(&testStyles, banner, testSession(), width, "")
 			for _, line := range strings.Split(got, "\n") {
 				require.LessOrEqual(t, ansi.StringWidth(line), width,
 					"%s banner overflows width %d: %q", banner, width, line)
@@ -145,7 +145,7 @@ func TestRenderNonPositiveWidthUsesFallback(t *testing.T) {
 	sess := testSession()
 	sess.Title = strings.Repeat("long ", 60)
 
-	got := Render(&testStyles, config.ExitBannerCompact, sess, 0)
+	got := Render(&testStyles, config.ExitBannerCompact, sess, 0, "")
 	for _, line := range strings.Split(got, "\n") {
 		require.LessOrEqual(t, ansi.StringWidth(line), FallbackWidth)
 	}
@@ -162,7 +162,7 @@ func TestRenderUsesActiveTheme(t *testing.T) {
 	for _, banner := range []config.ExitBanner{config.ExitBannerDefault, config.ExitBannerCompact} {
 		t.Run(string(banner), func(t *testing.T) {
 			t.Parallel()
-			got := Render(&theme, banner, testSession(), 100)
+			got := Render(&theme, banner, testSession(), 100, "")
 			require.Contains(t, got, "\x1b[1mSession  \x1b[mFix the flaky test")
 			require.Contains(t, got, "\x1b[1mContinue \x1b[mcrush -s 3d4a966")
 			if banner == config.ExitBannerDefault {
@@ -171,4 +171,12 @@ func TestRenderUsesActiveTheme(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRenderUsesCustomAppName(t *testing.T) {
+	t.Parallel()
+
+	got := Render(&testStyles, config.ExitBannerDefault, testSession(), 100, "Blush")
+	require.Contains(t, got, "Thanks for using Blush!")
+	require.NotContains(t, got, "Thanks for using Crush!")
 }

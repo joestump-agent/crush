@@ -27,6 +27,7 @@ type Opts struct {
 	VersionColor color.Color // version text color
 	Width        int         // width of the rendered logo, used for truncation
 	Hyper        bool        // whether it is Crush or Hypercrush
+	Name         string      // custom app name; empty defaults to "Crush"
 
 	// When true, stretch a random letterform on each render. Has no effect in
 	// compact mode. Mainly for testing. In production you will want to cache
@@ -61,12 +62,18 @@ func Render(base lipgloss.Style, version string, compact bool, o Opts) string {
 			LetterR,
 		}
 	}
-	crushLetterforms := []letterform{
-		LetterC,
-		LetterR,
-		LetterU,
-		LetterSAlt,
-		LetterH,
+
+	var crushLetterforms []letterform
+	if o.Name != "" && !strings.EqualFold(o.Name, "Crush") {
+		crushLetterforms = LetterformsForName(o.Name)
+	} else {
+		crushLetterforms = []letterform{
+			LetterC,
+			LetterR,
+			LetterU,
+			LetterSAlt,
+			LetterH,
+		}
 	}
 	if o.Hyper && !compact {
 		crushLetterforms = append(hyperLetterforms, crushLetterforms...)
@@ -150,8 +157,11 @@ func Render(base lipgloss.Style, version string, compact bool, o Opts) string {
 // smaller windows or sidebar usage.
 func SmallRender(t *styles.Styles, width int, o Opts) string {
 	name := "Crush"
+	if o.Name != "" {
+		name = o.Name
+	}
 	if o.Hyper {
-		name = "HYPERCRUSH"
+		name = "HYPER" + strings.ToUpper(name)
 	}
 	charm := "Charm™"
 	title := t.Logo.SmallCharm.Render(charm)

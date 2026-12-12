@@ -697,6 +697,11 @@ type UI struct {
 	}
 }
 
+// Common returns the shared UI common state, including config access.
+func (m *UI) Common() *common.Common {
+	return m.com
+}
+
 // New creates a new instance of the [UI] model.
 func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 	// Read the live config on every lookup so a reload that changes a
@@ -6866,7 +6871,7 @@ func (m *UI) renderEditorView(width int) string {
 // reserved scrollbar gutter) so it matches drawSidebar and is never clipped
 // when the gutter is drawn.
 func (m *UI) cacheSidebarLogo(width int) {
-	m.sidebarLogo = renderLogo(m.com.Styles, true, m.com.IsHyper(), width)
+	m.sidebarLogo = renderLogo(m.com.Styles, true, m.com.IsHyper(), width, m.com.AppName())
 }
 
 // applyThemeForProvider swaps the active theme to the one associated with
@@ -8619,7 +8624,7 @@ func (m *UI) toggleSkill(skillName string) tea.Cmd {
 }
 
 // renderLogo renders the Crush logo with the given styles and dimensions.
-func renderLogo(t *styles.Styles, compact, hyper bool, width int) string {
+func renderLogo(t *styles.Styles, compact, hyper bool, width int, appName string) string {
 	return logo.Render(t.Logo.GradCanvas, version.Version, compact, logo.Opts{
 		FieldColor:   t.Logo.FieldColor,
 		TitleColorA:  t.Logo.TitleColorA,
@@ -8628,6 +8633,7 @@ func renderLogo(t *styles.Styles, compact, hyper bool, width int) string {
 		VersionColor: t.Logo.VersionColor,
 		Width:        width,
 		Hyper:        hyper,
+		Name:         appName,
 	})
 }
 

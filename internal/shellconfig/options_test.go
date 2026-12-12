@@ -629,3 +629,21 @@ func TestOption_PromptMissingPath(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "usage: option prompt")
 }
+
+func TestOption_UIAppName(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "crushrc")
+	jsonBytes, err := LoadShellConfig(t.Context(), path, []byte(`option ui app-name Blush`))
+	require.NoError(t, err)
+
+	var result map[string]any
+	require.NoError(t, json.Unmarshal(jsonBytes, &result))
+
+	ui := result["options"].(map[string]any)["tui"].(map[string]any)
+	require.Equal(t, "Blush", ui["app_name"])
+
+	_, err = LoadShellConfig(t.Context(), path, []byte(`option ui app-name ""`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "requires a non-empty value")
+}

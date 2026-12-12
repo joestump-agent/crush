@@ -383,6 +383,11 @@ type TUIOptions struct {
 	WorkingDirFormat string     `json:"working_dir_format,omitempty" jsonschema:"description=Format for the working directory shown in the header. Supported placeholders: {cwd} for the path\\, {user} for the current user\\, {host} for the hostname.,default={user}@{host}:{cwd},example={cwd},example={host}:{cwd}"`
 	NerdFonts        *bool      `json:"nerd_fonts,omitempty" jsonschema:"description=Override Nerd Font glyph detection for the TUI: true forces glyphs on\\, false forces them off\\, and unset keeps automatic detection"`
 	ExitBanner       ExitBanner `json:"exit_banner,omitempty" jsonschema:"description=Exit banner style after quitting Crush,enum=default,enum=compact,enum=none,default=default"`
+	// AppName overrides the display name shown in the TUI logo and header.
+	// When set, the ASCII art logo dynamically renders this name instead
+	// of "CRUSH". The name is uppercased for the logo and title-cased for
+	// compact displays. Leave empty to use the default "Crush".
+	AppName string `json:"app_name,omitempty" jsonschema:"description=Custom display name for the TUI logo and header. Uppercased for the ASCII art logo. Leave empty for the default.,example=Blush,example=MyFork"`
 }
 
 // IsTransparent reports whether the TUI draws a transparent background. The
@@ -404,6 +409,22 @@ func (t *TUIOptions) ScrollSpeedValue() float64 {
 		return DefaultScrollSpeed
 	}
 	return max(*t.ScrollSpeed, 0.1)
+}
+
+// DisplayName returns the configured app display name, defaulting to
+// "Crush" when unset. This is the title-cased form used in compact logos
+// and messages. Use DisplayNameUpper for the ASCII art logo.
+func (t *TUIOptions) DisplayName() string {
+	if t != nil && t.AppName != "" {
+		return t.AppName
+	}
+	return "Crush"
+}
+
+// DisplayNameUpper returns the uppercased display name for the ASCII art
+// logo. Defaults to "CRUSH".
+func (t *TUIOptions) DisplayNameUpper() string {
+	return strings.ToUpper(t.DisplayName())
 }
 
 // UnmarshalJSON tolerates the legacy string form of the "theme" field.

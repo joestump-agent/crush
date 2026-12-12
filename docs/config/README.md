@@ -1260,6 +1260,10 @@ Available Keys:
                                 with {cwd}, {user} and {host} placeholders;
                                 defaults to {user}@{host}:{cwd}; falls back
                                 to {cwd} when the header is too narrow
+  app-name string               custom display name for the TUI logo and
+                                header; the ASCII art logo renders it
+                                uppercased and the compact displays use it
+                                as-is; defaults to Crush
 ```
 
 ```bash
@@ -1273,6 +1277,7 @@ option ui exit-banner compact
 option ui completions-max-depth 4
 option ui completions-max-items 200
 option ui working-dir-format "{host}:{cwd}"
+option ui app-name Blush
 ```
 
 > [!IMPORTANT]

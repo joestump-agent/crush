@@ -20,8 +20,10 @@ const FallbackWidth = 80
 
 // Render returns the exit banner using the active theme, or an empty string when
 // there is nothing to print. A nil or untitled session means the resume hint is
-// omitted, which for the compact banner leaves nothing at all.
-func Render(t *styles.Styles, banner config.ExitBanner, sess *session.Session, width int) string {
+// omitted, which for the compact banner leaves nothing at all. appName
+// overrides the display name in the logo and farewell message; empty defaults
+// to "Crush".
+func Render(t *styles.Styles, banner config.ExitBanner, sess *session.Session, width int, appName string) string {
 	if width <= 0 {
 		width = FallbackWidth
 	}
@@ -42,7 +44,7 @@ func Render(t *styles.Styles, banner config.ExitBanner, sess *session.Session, w
 		style := lipgloss.NewStyle().Padding(1, 3)
 		contentWidth := width - style.GetHorizontalFrameSize()
 
-		sections := []string{logoSection(t, contentWidth)}
+		sections := []string{logoSection(t, contentWidth, appName)}
 		if hasSession {
 			sections = append(sections, sessionResumeLines(t, sess, contentWidth))
 		}
@@ -51,7 +53,11 @@ func Render(t *styles.Styles, banner config.ExitBanner, sess *session.Session, w
 }
 
 // logoSection returns the ASCII art logo followed by the parting message.
-func logoSection(t *styles.Styles, contentWidth int) string {
+func logoSection(t *styles.Styles, contentWidth int, appName string) string {
+	displayName := appName
+	if displayName == "" {
+		displayName = "Crush"
+	}
 	crushLogo := logo.Render(t.Logo.GradCanvas, version.Version, true, logo.Opts{
 		FieldColor:   t.Logo.FieldColor,
 		TitleColorA:  t.Logo.TitleColorA,
@@ -59,11 +65,12 @@ func logoSection(t *styles.Styles, contentWidth int) string {
 		CharmColor:   t.Logo.CharmColor,
 		VersionColor: t.Logo.VersionColor,
 		Hyper:        false,
+		Name:         displayName,
 	})
 	// Wrap the greeting and the message together: wrapping only the message
 	// leaves the greeting's own width unaccounted for and overflows the frame.
 	return crushLogo + "\n" +
-		t.ExitBanner.Text.Width(contentWidth).Render("Thanks for using Crush! "+randomExitMessage())
+		t.ExitBanner.Text.Width(contentWidth).Render("Thanks for using "+displayName+"! "+randomExitMessage())
 }
 
 // sessionResumeLines returns the "Session  <title>\nContinue crush -s <hash>"
