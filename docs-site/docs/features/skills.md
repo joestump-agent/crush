@@ -118,6 +118,36 @@ configure these:
 option skill-path "$HOME/squid-skills" "./other-skills"
 ```
 
+## Skills from MCP servers
+
+:::info[Fork feature]
+Loading skills from MCP servers is an addition in the `joestump-agent/crush`
+fork, implementing the [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview)
+(`io.modelcontextprotocol/skills`, SEP-2640).
+:::
+
+MCP servers can publish [Agent Skills](https://agentskills.io) alongside
+their tools. When a configured server declares the extension, Crush lists
+its skills at connect time and they join the same available-skills set as
+built-in, user, and project skills — the server ships its own usage
+guidance, and you install nothing separately.
+
+- **Lazy.** Only the name and description enter the prompt at first; the
+  `SKILL.md` body is fetched when the skill is actually read.
+- **Verified.** Every file is checked against the manifest the server
+  published with its entry — byte size, SHA-256 digest, and, for
+  `SKILL.md`, the frontmatter — before its content reaches the model. A
+  file the server did not list fails verification instead of loading.
+- **No silent collisions.** An MCP skill whose name collides with a local
+  skill is skipped with a warning: a server can neither shadow your skills
+  nor be shadowed by them.
+- **Disable like any other.** The disabled-skills setting and the skills
+  dialog apply to MCP skills by name.
+
+MCP skills appear in the skills catalog with an `mcp:<server>` source label
+and an `mcp://<server>/<skill>/SKILL.md` location. When the server
+disconnects or is removed, its skills go with it.
+
 ## Getting some skills
 
 The [anthropics/skills](https://github.com/anthropics/skills) repo is a good

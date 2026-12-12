@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +18,7 @@ const (
 	SourceSystem  SourceType = "system"
 	SourceUser    SourceType = "user"
 	SourceProject SourceType = "project"
+	SourceMCP     SourceType = "mcp"
 )
 
 // CatalogEntry describes an effective visible skill for frontend display.
@@ -74,8 +76,10 @@ func FindEffective(active []*Skill, skillID string) (*Skill, error) {
 }
 
 // ReadContent reads the contents of a visible skill by ID and returns
-// the raw bytes along with metadata about the skill.
-func ReadContent(active []*Skill, skillPaths []string, workingDir string, skillID string) ([]byte, SkillReadResult, error) {
+// the raw bytes along with metadata about the skill. MCP-served skills are
+// fetched through the installed MCP reader hook, which verifies the content
+// against the skill's manifest before returning it.
+func ReadContent(ctx context.Context, active []*Skill, skillPaths []string, workingDir string, skillID string) ([]byte, SkillReadResult, error) {
 	skill, err := FindEffective(active, skillID)
 	if err != nil {
 		return nil, SkillReadResult{}, err
@@ -87,6 +91,14 @@ func ReadContent(active []*Skill, skillPaths []string, workingDir string, skillI
 		Description: skill.Description,
 		Source:      source,
 		Builtin:     skill.Builtin,
+	}
+
+	if skill.MCPSkill != nil {
+		content, err := ReadMCPSkillContent(ctx, skillID)
+		if err != nil {
+			return nil, SkillReadResult{}, fmt.Errorf("read MCP skill %q: %w", skillID, err)
+		}
+		return content, result, nil
 	}
 
 	if skill.Builtin {
@@ -106,6 +118,11 @@ func ReadContent(active []*Skill, skillPaths []string, workingDir string, skillI
 }
 
 func skillLabel(skillPaths []string, workingDir string, skill *Skill) (string, SourceType) {
+	if skill.MCPSkill != nil {
+		// The label names the serving MCP server: SEP-2640 identifies a skill
+		// by server origin plus URI, and the UI should show the origin.
+		return "mcp:" + skill.MCPSkill.Server, SourceMCP
+	}
 	if skill.Builtin {
 		return string(SourceSystem) + ":" + skill.Name, SourceSystem
 	}
