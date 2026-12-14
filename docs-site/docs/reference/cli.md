@@ -167,7 +167,7 @@ crush update-providers embedded             # reset to the build's embedded copy
 
 ## `server`
 
-Start the Crush server. See
+Start the Crush server. `crush serve` is an alias. See
 [Server and workspaces](/features/server-and-workspaces).
 
 | Flag | Short | Does |
