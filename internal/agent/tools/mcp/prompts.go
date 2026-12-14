@@ -56,12 +56,14 @@ func GetPromptMessages(ctx context.Context, cfg *config.ConfigStore, clientName,
 
 	var messages []string
 	for _, msg := range result.Messages {
-		if msg.Role != "user" {
+		if msg == nil {
 			continue
 		}
 		if textContent, ok := msg.Content.(*mcp.TextContent); ok {
 			messages = append(messages, textContent.Text)
+			continue
 		}
+		slog.Debug("MCP prompt message has non-text content, skipping", "server", clientName, "prompt", promptName, "role", msg.Role)
 	}
 	return messages, nil
 }
@@ -101,6 +103,10 @@ func getPrompts(ctx context.Context, c *ClientSession) ([]*Prompt, error) {
 	}
 	result, err := c.ListPrompts(ctx, &mcp.ListPromptsParams{})
 	if err != nil {
+		if isMethodNotFoundError(err) {
+			slog.Warn("MCP server does not support prompts/list", "error", err)
+			return nil, nil
+		}
 		return nil, err
 	}
 	return result.Prompts, nil

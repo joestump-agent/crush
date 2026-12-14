@@ -110,6 +110,7 @@ separately.
 | Command filter matches shortcuts | Typing a command's shortcut in the `/` menu filtered it out. |
 | Tied project timestamps ordered by recency | Projects registered in the same instant sorted arbitrarily. |
 | Backspace in the commands filter | Backspace was swallowed in the top-level commands filter. |
+| MCP prompts pipeline hardened | A server that rejected `prompts/list` with "method not found" failed the whole listing, and assistant-role or non-text prompt messages lost their text. Ported from the unmerged upstream [charmbracelet/crush#3390](https://github.com/charmbracelet/crush/pull/3390). |
 
 ## What this fork does *not* add
 
