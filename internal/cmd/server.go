@@ -25,8 +25,9 @@ func init() {
 }
 
 var serverCmd = &cobra.Command{
-	Use:   "server",
-	Short: "Start the Crush server",
+	Aliases: []string{"serve"},
+	Use:     "server",
+	Short:   "Start the Crush server",
 	Long: `Start the Crush server.
 
 Usage:
@@ -43,6 +44,8 @@ Usage:
 While the server is running, browse the HTTP API docs at /v1/docs/
 (e.g. http://127.0.0.1:8080/v1/docs/). The OpenAPI 3.1 spec is served
 at /v1/docs/openapi.json.
+
+"crush serve" is an alias for "crush server".
 
 The server keeps running until it is stopped (Ctrl+C, SIGTERM, or a
 shutdown request), and its workspaces remain hosted after their clients

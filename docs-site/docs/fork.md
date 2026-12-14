@@ -110,6 +110,7 @@ separately.
 | Command filter matches shortcuts | Typing a command's shortcut in the `/` menu filtered it out. |
 | Tied project timestamps ordered by recency | Projects registered in the same instant sorted arbitrarily. |
 | Backspace in the commands filter | Backspace was swallowed in the top-level commands filter. |
+| [`crush serve` alias](https://github.com/charmbracelet/crush/pull/3637) | `crush serve`, the spelling the README documents, died with `unknown command "serve"`. It now starts the server, same as `crush server`. |
 
 ## What this fork does *not* add
 
