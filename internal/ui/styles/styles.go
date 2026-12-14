@@ -72,6 +72,10 @@ const (
 	TodoCompletedIcon  string = "✓"
 	TodoPendingIcon    string = "•"
 	TodoInProgressIcon string = "→"
+	// TodoPausedIcon marks an in-progress todo whose session is idle: the
+	// work is neither advancing nor abandoned, so it reads as paused rather
+	// than as the spinner's active execution.
+	TodoPausedIcon string = "⏸"
 
 	CronRecurringIcon string = "↻"
 	CronOneShotIcon   string = "⏱"

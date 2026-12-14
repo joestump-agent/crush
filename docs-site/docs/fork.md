@@ -110,6 +110,7 @@ separately.
 | Command filter matches shortcuts | Typing a command's shortcut in the `/` menu filtered it out. |
 | Tied project timestamps ordered by recency | Projects registered in the same instant sorted arbitrarily. |
 | Backspace in the commands filter | Backspace was swallowed in the top-level commands filter. |
+| Paused To-Dos look paused | An in-progress To-Do showed the same spinner whether the agent was executing it or the session was merely idle (reopened session, agent busy elsewhere). The pill now shows a pause glyph when the viewed session is idle. Finishes the port of [charmbracelet/crush#3351](https://github.com/charmbracelet/crush/pull/3351). |
 
 ## What this fork does *not* add
 

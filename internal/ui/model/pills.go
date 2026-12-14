@@ -370,6 +370,10 @@ func (m *UI) renderPills() {
 	if m.todoIsSpinning {
 		m.lastTodoSpinnerFrame = spinnerFrameIndex(m.animClock.clock())
 		inProgressIcon = t.Pills.TodoSpinner.Render(subAgentSpinnerFrames[m.lastTodoSpinnerFrame])
+	} else if !m.isCurrentSessionBusy() {
+		// The todo is in progress but this session is idle, so show it as
+		// paused rather than as the spinner's active execution.
+		inProgressIcon = t.Tool.TodoInProgressIcon.Render(styles.TodoPausedIcon)
 	}
 
 	helpDesc := "open"
